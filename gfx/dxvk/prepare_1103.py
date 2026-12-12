@@ -253,6 +253,79 @@ replace("src/dxvk/dxvk_state_cache.cpp",
         "#ifndef DXVK_NATIVE\n"
         "        m_workerThreads[i].set_priority(ThreadPriority::Lowest);\n"
         "#endif\n")
+# 9. GDI surface (CI run 34 link failure): CMakeLists_1103.txt excludes
+#    d3d11_gdi.cpp/util_gdi.cpp, same as the 1.9.2 backend, but upstream
+#    1.10.3's D3D11DXGISurface creates/uses D3D11GDISurface unguarded, so
+#    ctor/dtor/Acquire/Release were undefined at link. dxvk-native guards
+#    exactly these four call sites with #ifndef DXVK_NATIVE (and its
+#    meson only adds d3d11_gdi.cpp to non-native builds: "We don't want
+#    to allow GDI interop on *any* native builds"); replicate that diff.
+#    m_gdiSurface then stays nullptr and GetDC/ReleaseDC return
+#    DXGI_ERROR_INVALID_CALL, the native behaviour. QueryInterface for
+#    IDXGISurface/1/2 is untouched: the surface object still exists and
+#    Map/Unmap/GetDesc/GetResource keep working, only the GDI DC
+#    (IDXGISurface1::GetDC) is unavailable, as on the 1.9.2 backend.
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (pTexture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)\n"
+        "      m_gdiSurface = new D3D11GDISurface(m_resource, 0);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (pTexture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)\n"
+        "      m_gdiSurface = new D3D11GDISurface(m_resource, 0);\n"
+        "#endif\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "  D3D11DXGISurface::~D3D11DXGISurface() {\n"
+        "    if (m_gdiSurface)\n"
+        "      delete m_gdiSurface;\n"
+        "  }\n",
+        "  D3D11DXGISurface::~D3D11DXGISurface() {\n"
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      delete m_gdiSurface;\n"
+        "#endif\n"
+        "  }\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (!m_gdiSurface)\n"
+        "      return DXGI_ERROR_INVALID_CALL;\n"
+        "    \n"
+        "    return m_gdiSurface->Acquire(Discard, phdc);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      return m_gdiSurface->Acquire(Discard, phdc);\n"
+        "#endif\n"
+        "    \n"
+        "    return DXGI_ERROR_INVALID_CALL;\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (!m_gdiSurface)\n"
+        "      return DXGI_ERROR_INVALID_CALL;\n"
+        "\n"
+        "    return m_gdiSurface->Release(pDirtyRect);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      return m_gdiSurface->Release(pDirtyRect);\n"
+        "#endif\n"
+        "\n"
+        "    return DXGI_ERROR_INVALID_CALL;\n")
+# 10. OpenVR/OpenXR extension providers (same run 34 link failure):
+#     dxvk_openvr.cpp/dxvk_openxr.cpp are excluded in the CMake (they
+#     load openvr_api/wineopenxr DLLs and read the registry), but
+#     upstream 1.10.3 registers VrInstance::s_instance and
+#     DxvkXrProvider::s_instance unguarded in DxvkInstance's ctor.
+#     dxvk-native guards both push_backs with #ifndef DXVK_NATIVE (its
+#     meson likewise only compiles the two files for the win32 WSI);
+#     replicate the guard. The native version also gates each provider
+#     on m_options.enableOpenVR/enableOpenXR, but those DxvkOptions
+#     fields no longer exist in 1.10.3, so only the DXVK_NATIVE guard
+#     carries over. No VR/XR extensions are requested on Android --
+#     same as the 1.9.2 backend.
+replace("src/dxvk/dxvk_instance.cpp",
+        "    m_extProviders.push_back(&DxvkPlatformExts::s_instance);\n"
+        "    m_extProviders.push_back(&VrInstance::s_instance);\n"
+        "    m_extProviders.push_back(&DxvkXrProvider::s_instance);\n",
+        "    m_extProviders.push_back(&DxvkPlatformExts::s_instance);\n"
+        "#ifndef DXVK_NATIVE\n"
+        "    m_extProviders.push_back(&VrInstance::s_instance);\n"
+        "    m_extProviders.push_back(&DxvkXrProvider::s_instance);\n"
+        "#endif\n")
 replace("src/dxgi/dxgi_include.h",
         "#if defined(__WINE__)\n  #define DLLEXPORT __attribute__((visibility(\"default\")))",
         "#if defined(__WINE__) || (defined(DXVK_NATIVE) && !defined(_WIN32))\n"
