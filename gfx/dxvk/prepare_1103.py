@@ -138,6 +138,121 @@ def replace(path, old, new, count=1):
 replace("include/native/windows/windows_base.h",
         "typedef HANDLE HWND;\n",
         "typedef HANDLE HWND;\ntypedef HANDLE HINSTANCE;\n")
+# CI run 33 + anti-repetition sweep of the whole compiled 1.10.3 tree
+# (grep for Win32 APIs/types + syntax-compiling all 142 TUs of the CMake
+# globs against the prepared tree). Findings, all in code that is new or
+# changed since 1.9.2 -- the native layer provides Win32 *types* only, no
+# functions and not even INVALID_HANDLE_VALUE:
+# 1. util_fps_limiter.cpp (the run 33 failure): initialize() resolves
+#    ntdll NtDelayExecution/NtQueryTimerResolution/NtSetTimerResolution via
+#    GetModuleHandleW/GetProcAddress unguarded. dxvk-native guards exactly
+#    this block with #ifdef _WIN32 and falls into the "1ms sleep
+#    granularity" branch otherwise; replicate that diff byte for byte.
+#    NtDelayExecution then stays nullptr, so sleep() uses
+#    std::this_thread::sleep_for -- the native behaviour, no semantic
+#    change to the limiter itself.
+replace("src/util/util_fps_limiter.cpp",
+        "  void FpsLimiter::initialize() {\n"
+        "    HMODULE ntdll = ::GetModuleHandleW(L\"ntdll.dll\");\n",
+        "  void FpsLimiter::initialize() {\n"
+        "#ifdef _WIN32\n"
+        "    HMODULE ntdll = ::GetModuleHandleW(L\"ntdll.dll\");\n")
+replace("src/util/util_fps_limiter.cpp",
+        "    } else {\n"
+        "      // Assume 1ms sleep granularity by default\n",
+        "    } else\n"
+        "#endif\n"
+        "    {\n"
+        "      // Assume 1ms sleep granularity by default\n")
+# 2. INVALID_HANDLE_VALUE is used unguarded across the shared-resource /
+#    shared-fence code new in 1.10 (d3d11_device/fence/resource/texture,
+#    dxvk_fence/image/memory) but defined nowhere in the native headers.
+#    Same class of fix as HINSTANCE above: provide the missing macro.
+replace("include/native/windows/windows_base.h",
+        "typedef HANDLE HINSTANCE;\n",
+        "typedef HANDLE HINSTANCE;\n"
+        "#define INVALID_HANDLE_VALUE ((HANDLE)-1)\n")
+# 3. DxvkFenceCreateInfo::sharedHandle and DxvkSharedHandleInfo::handle
+#    exist only under #ifdef _WIN32 (a void* dummy otherwise), but the
+#    .cpp files assign/read them unguarded (d3d11_fence, d3d11_texture,
+#    dxvk_fence). Let the real member exist on DXVK_NATIVE too: the
+#    import/export paths stay gated by the driver's external
+#    semaphore/memory feature bits, which PanVK does not advertise for
+#    Win32 handle types, so they degrade to the upstream warnings.
+replace("src/dxvk/dxvk_fence.h",
+        "#ifdef _WIN32\n"
+        "      HANDLE          sharedHandle = INVALID_HANDLE_VALUE;\n",
+        "#if defined(_WIN32) || defined(DXVK_NATIVE)\n"
+        "      HANDLE          sharedHandle = INVALID_HANDLE_VALUE;\n")
+replace("src/dxvk/dxvk_memory.h",
+        "#ifdef _WIN32\n"
+        "      HANDLE                             handle = INVALID_HANDLE_VALUE;\n",
+        "#if defined(_WIN32) || defined(DXVK_NATIVE)\n"
+        "      HANDLE                             handle = INVALID_HANDLE_VALUE;\n")
+# 4. d3d11_annotation.cpp registers the annotation object with d3d9.dll
+#    via LoadLibraryA/GetProcAddress (new in 1.10; dxvk-native has no
+#    registration at all). No d3d9.dll on Android: make it a no-op, the
+#    debug-label paths in BeginEvent/EndEvent/SetMarker are unaffected.
+replace("src/d3d11/d3d11_annotation.cpp",
+        "  static void RegisterUserDefinedAnnotation(IDXVKUserDefinedAnnotation* annotation) {\n",
+        "  static void RegisterUserDefinedAnnotation(IDXVKUserDefinedAnnotation* annotation) {\n"
+        "#ifdef DXVK_NATIVE\n"
+        "    (void)annotation;  // hp: no d3d9.dll to register with on native\n"
+        "#else\n")
+replace("src/d3d11/d3d11_annotation.cpp",
+        "    registrationFunction(annotation);\n"
+        "  }\n",
+        "    registrationFunction(annotation);\n"
+        "#endif\n"
+        "  }\n")
+# 5. D3D11Fence::SetEventOnCompletion signals a guest event with SetEvent;
+#    route it through the host hook like dxgi_adapter and Flush1 do.
+replace("src/d3d11/d3d11_fence.cpp",
+        '#include "d3d11_fence.h"\n#include "d3d11_device.h"\n',
+        '#include "d3d11_fence.h"\n#include "d3d11_device.h"\n'
+        'extern "C" void hp_dxvk_event_set(void* h);\n')
+replace("src/d3d11/d3d11_fence.cpp",
+        "      SetEvent(hEvent);",
+        "      hp_dxvk_event_set(hEvent);")
+# 6. ExportImageInfo closes the shared handle with CloseHandle. On native
+#    the handle is always INVALID_HANDLE_VALUE (openKmtHandle stub above,
+#    DxvkImage::sharedHandle's Win32 block compiled out), so there is
+#    never anything to close -- same treatment as ntHandle in
+#    d3d11_device.cpp below.
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (hSharedHandle != INVALID_HANDLE_VALUE)\n"
+        "      CloseHandle(hSharedHandle);",
+        "    // hp: no CloseHandle on native; hSharedHandle is always\n"
+        "    // INVALID_HANDLE_VALUE here (see util_shared_res stub)")
+# 7. Not Win32, found by the same sweep: the GPU_PROF patch below calls
+#    m_cmd->cmdResetQueryPool(), which dxvk-native's DxvkCommandList has
+#    but upstream 1.10.3 dropped (only host-side resetQuery() remains).
+#    Restore the native method verbatim (init buffer + used-flag) so the
+#    prof code keeps its 1.9.2 semantics.
+replace("src/dxvk/dxvk_cmdlist.h",
+        "    void cmdBeginDebugUtilsLabel(VkDebugUtilsLabelEXT *pLabelInfo);\n",
+        "    void cmdResetQueryPool(\n"
+        "            VkQueryPool             queryPool,\n"
+        "            uint32_t                firstQuery,\n"
+        "            uint32_t                queryCount) {\n"
+        "      m_cmdBuffersUsed.set(DxvkCmdBuffer::InitBuffer);\n"
+        "      \n"
+        "      m_vkd->vkCmdResetQueryPool(m_initBuffer,\n"
+        "        queryPool, firstQuery, queryCount);\n"
+        "    }\n"
+        "    \n"
+        "    \n"
+        "    void cmdBeginDebugUtilsLabel(VkDebugUtilsLabelEXT *pLabelInfo);\n")
+# 8. DxvkStateCache sets worker-thread priority via
+#    dxvk::thread::set_priority(ThreadPriority::Lowest), which only exists
+#    in the Win32 thread wrapper (on native dxvk::thread is std::thread
+#    and ThreadPriority is not even declared). dxvk-native guards the
+#    call with #ifndef DXVK_NATIVE; upstream dropped the guard.
+replace("src/dxvk/dxvk_state_cache.cpp",
+        "        m_workerThreads[i].set_priority(ThreadPriority::Lowest);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "        m_workerThreads[i].set_priority(ThreadPriority::Lowest);\n"
+        "#endif\n")
 replace("src/dxgi/dxgi_include.h",
         "#if defined(__WINE__)\n  #define DLLEXPORT __attribute__((visibility(\"default\")))",
         "#if defined(__WINE__) || (defined(DXVK_NATIVE) && !defined(_WIN32))\n"
