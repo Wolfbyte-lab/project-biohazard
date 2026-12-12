@@ -120,6 +120,24 @@ def replace(path, old, new, count=1):
 # ---- native-ize the 1.10.3 files that still call Win32 directly ------------
 # (dxgi_swapchain/dxgi_output/util_monitor/presenter came from dxvk-native
 # above; these are the remaining upstream files with Win32 calls.)
+# Upstream vulkan_loader.h defines VK_USE_PLATFORM_WIN32_KHR unconditionally
+# (dxvk-native guards it with _WIN32 and includes vulkan_native.h instead),
+# so vulkan.h pulls <windows.h> + vulkan_win32.h into every TU that reaches
+# dxvk_include.h. The grafted native windows_base.h already provides HWND,
+# HMONITOR, LPCWSTR and SECURITY_ATTRIBUTES for that header -- everything
+# except HINSTANCE, which is the one type the 1.9.2 backend never needed
+# (its loader never includes vulkan_win32.h). CI run 32 died on exactly
+# that in com_guid.cpp, the TU that reaches vulkan.h before any directx
+# header. Add the missing typedef next to its siblings instead of
+# suppressing vulkan_win32.h: dxvk_extensions.h uses the extension-name
+# macros only that header defines (VK_KHR_EXTERNAL_MEMORY_WIN32_*,
+# VK_KHR_EXTERNAL_SEMAPHORE_WIN32_*, VK_EXT_FULL_SCREEN_EXCLUSIVE_*), and
+# grafting dxvk-native's include/vulkan would not help either -- its
+# vulkan.h/vulkan_win32.h are byte-identical to upstream's and its
+# vulkan_core.h is the older 1.9.2 one.
+replace("include/native/windows/windows_base.h",
+        "typedef HANDLE HWND;\n",
+        "typedef HANDLE HWND;\ntypedef HANDLE HINSTANCE;\n")
 replace("src/dxgi/dxgi_include.h",
         "#if defined(__WINE__)\n  #define DLLEXPORT __attribute__((visibility(\"default\")))",
         "#if defined(__WINE__) || (defined(DXVK_NATIVE) && !defined(_WIN32))\n"
