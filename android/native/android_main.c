@@ -807,6 +807,18 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxgi.maxFrameLatency = %d\n",
                 tbdr_safe ? "False" : "True",
                 frame_q);
+            /* WinlatorMali evidence (Eai's own logs, 2026-12-12): the
+             * wrapper-leegao stack runs DXVK 1.10.3-async with an aggressive
+             * conf. Keys are adopted only where support is evidenced:
+             * ignoreGraphicsBarriers exists in the 1.9.2/1.10.3 sources
+             * (prepare.py/prepare_1103.py patch its config read) and is a
+             * barrier-relaxing option with the same visual-corruption risk
+             * class as relaxedBarriers, so it follows the TBDR Safe toggle
+             * (default safe = False). Not emitted for 2.6.9: no evidence in
+             * prepare_269.py that the key exists there. */
+            if (!is_dxvk_269)
+                fprintf(cf, "d3d11.ignoreGraphicsBarriers = %s\n",
+                        tbdr_safe ? "False" : "True");
             if (is_dxvk_269) {
                 /* 2.6.9-gplall only: framepacer + minSwapchainLatency exist
                  * here (prepare_269.py patches dxvk_presenter.cpp's
@@ -846,6 +858,22 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     "dxvk.numCompilerThreads = %d\n",
                     async_on ? "True" : "False",
                     compiler_threads);
+                /* Remaining WinlatorMali 1.10.3-async keys, all evidenced
+                 * as effective in the Eai's dxgi log on this exact backend
+                 * version. useEarlyDiscard/shrinkBindingSlots are
+                 * descriptor/discard optimizations with no barrier
+                 * semantics; maxQueuedFrames=1 matches the FrameQ=1
+                 * default queue depth; allowMapFlagNoWait avoids map
+                 * stalls. Not emitted for 1.9.2/2.6.9 (support not
+                 * evidenced in their prepare scripts). maxDeviceMemory /
+                 * nvapiHack from that conf are refused: lying about VRAM
+                 * on a device already dying of low memory in Winlator is
+                 * the wrong direction. */
+                fprintf(cf,
+                    "dxvk.useEarlyDiscard = True\n"
+                    "dxvk.shrinkBindingSlots = True\n"
+                    "d3d11.maxQueuedFrames = 1\n"
+                    "d3d11.allowMapFlagNoWait = True\n");
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
