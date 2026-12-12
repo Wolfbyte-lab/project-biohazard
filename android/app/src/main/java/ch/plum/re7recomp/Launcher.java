@@ -45,7 +45,8 @@ public class Launcher extends Activity {
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
     static final String PREF_FPS_HUD = "fps_hud";
     static final String PREF_ADRENO_TURBO = "adreno_turbo";
-    static final String PREF_PERF_LOG = "perf_log";
+    static final String PREF_PERF_LOG = "perf_log"; // opt-in, default off (0.4.4); a stored value is always respected
+    static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack)
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 2 | 4
     static final String PREF_ASPECT = "aspect_mode";          // full | 16_9 | 16_10 | 4_3
@@ -54,7 +55,6 @@ public class Launcher extends Activity {
     static final String PREF_FRAME_QUEUE = "frame_queue";     // 1 | 2 | 3
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async
-    static final String PREF_VK_WRAPPER = "vk_wrapper";       // true | false (default off)
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 2048 | 3072 | 4096 | 6144
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
@@ -66,8 +66,8 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, wrapperBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -254,8 +254,10 @@ public class Launcher extends Activity {
         hudBtn.setText(getString(R.string.setting_fps_hud, getString(hud ? R.string.opt_on : R.string.opt_off)));
         boolean turbo = p.getBoolean(PREF_ADRENO_TURBO, false);
         turboBtn.setText(getString(R.string.setting_turbo, getString(turbo ? R.string.opt_on : R.string.opt_off)));
-        boolean perf = p.getBoolean(PREF_PERF_LOG, true);
+        boolean perf = p.getBoolean(PREF_PERF_LOG, false);
         perfLogBtn.setText(getString(R.string.setting_perf_log, getString(perf ? R.string.opt_on : R.string.opt_off)));
+        boolean jitCompat = p.getBoolean(PREF_JIT_COMPAT, false);
+        jitCompatBtn.setText(getString(R.string.setting_jit_compat, getString(jitCompat ? R.string.opt_on : R.string.opt_off)));
 
         String cpus = p.getString(PREF_CPU_CORES, "auto");
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
@@ -289,8 +291,6 @@ public class Launcher extends Activity {
         if ("2.6.9".equals(dxvkVer)) dxvkStr = R.string.dxvk_269;
         else if ("1.10.3-async".equals(dxvkVer)) dxvkStr = R.string.dxvk_1103_async;
         dxvkBtn.setText(getString(R.string.setting_dxvk, getString(dxvkStr)));
-        boolean vkWrapper = p.getBoolean(PREF_VK_WRAPPER, false);
-        wrapperBtn.setText(getString(R.string.setting_vk_wrapper, getString(vkWrapper ? R.string.opt_on : R.string.opt_off)));
 
         String asyncMode = p.getString(PREF_DXVK_ASYNC, "gpl_async");
         int aStr = R.string.async_gpl;
@@ -402,7 +402,6 @@ public class Launcher extends Activity {
           .append(" tbdrSafe=").append(p.getBoolean(PREF_TBDR_SAFE, true))
           .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
-          .append(" vk_wrapper=").append(p.getBoolean(PREF_VK_WRAPPER, false))
           .append(" vram=").append(p.getString(PREF_VRAM_MB, "auto"))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
@@ -411,7 +410,7 @@ public class Launcher extends Activity {
           .append(" touch=").append(p.getString(PREF_TOUCH, "auto"))
           .append(" hud=").append(p.getBoolean(PREF_FPS_HUD, false))
           .append(" turbo=").append(p.getBoolean(PREF_ADRENO_TURBO, false))
-          .append(" perf=").append(p.getBoolean(PREF_PERF_LOG, true))
+          .append(" perf=").append(p.getBoolean(PREF_PERF_LOG, false))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "4")).append('\n');
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
@@ -717,12 +716,19 @@ public class Launcher extends Activity {
         perfLogBtn = new Button(this);
         perfLogBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_PERF_LOG, !p.getBoolean(PREF_PERF_LOG, true)).apply();
+            p.edit().putBoolean(PREF_PERF_LOG, !p.getBoolean(PREF_PERF_LOG, false)).apply();
+            updateSettingButtons();
+        });
+        jitCompatBtn = new Button(this);
+        jitCompatBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_JIT_COMPAT, !p.getBoolean(PREF_JIT_COMPAT, false)).apply();
             updateSettingButtons();
         });
         settingsRow3.addView(hudBtn, wp);
         settingsRow3.addView(turboBtn, wp);
         settingsRow3.addView(perfLogBtn, wp);
+        settingsRow3.addView(jitCompatBtn, wp);
         col.addView(settingsRow3);
 
         LinearLayout settingsRow4 = new LinearLayout(this);
@@ -841,17 +847,6 @@ public class Launcher extends Activity {
         settingsRow7.addView(rumbleBtn, wp);
         col.addView(settingsRow7);
 
-        LinearLayout settingsRow8 = new LinearLayout(this);
-        settingsRow8.setOrientation(LinearLayout.HORIZONTAL);
-        settingsRow8.setPadding(0, dp(6), 0, 0);
-        wrapperBtn = new Button(this);
-        wrapperBtn.setOnClickListener(v -> {
-            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_VK_WRAPPER, !p.getBoolean(PREF_VK_WRAPPER, false)).apply();
-            updateSettingButtons();
-        });
-        settingsRow8.addView(wrapperBtn, wp);
-        col.addView(settingsRow8);
         updateSettingButtons();
 
         LinearLayout toolsRow = new LinearLayout(this);
@@ -1014,7 +1009,8 @@ public class Launcher extends Activity {
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
         i.putExtra("fps_hud", p.getBoolean(PREF_FPS_HUD, false));
         i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
-        i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, true));
+        i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, false));
+        i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
         i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "4"));
         i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));
@@ -1025,7 +1021,6 @@ public class Launcher extends Activity {
         String overrideDxvk = getIntent() != null ? getIntent().getStringExtra("dxvk_ver") : null;
         i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
-        i.putExtra("vk_wrapper", p.getBoolean(PREF_VK_WRAPPER, false));
         i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, "auto"));
         i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
         i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));

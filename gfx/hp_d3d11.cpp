@@ -5,6 +5,7 @@
 // factory, and knows the handful of methods the generic forwarding cannot call:
 //   - float arguments / results (ClearDepthStencilView, Set/GetResourceMinLOD),
 //   - DXGI descriptions with WCHAR names (DXVK native: 4-byte wchar_t, Windows: 2 bytes).
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -699,9 +700,17 @@ static uint64_t mono_ns() {
 static uint64_t mono_us() { return mono_ns() / 1000ull; }
 /* Precision monotonic frame pacer driven by W64_FPS_CAP (or HP_FPS_LIMIT override; 0 = uncapped).
  * Prevents 120 Hz MAILBOX displays from spinning menus/loading at 150-300 fps and heating the SoC,
- * and locks 30 FPS mode to exact 33.33 ms intervals (4x divider on 120 Hz, 2x on 60 Hz). */
+ * and locks 30 FPS mode to exact 33.33 ms intervals (4x divider on 120 Hz, 2x on 60 Hz).
+ *
+ * Sleep, don't spin (0.4.4): the old pacer busy-waited up to 400 us at the end of
+ * every frame (~12 ms/s of a big core at 30 fps, pure heat). Now it sleeps with
+ * clock_nanosleep(TIMER_ABSTIME) until the deadline minus a small residual spin
+ * (default 50 us, only to absorb wakeup jitter). Kill-switch / A/B knob:
+ * HP_PACER_SPIN_US=<us> (400 = pre-0.4.4 behaviour, 0 = pure sleep, clamped to
+ * 0..1000). The effective value is logged once at pacer init. */
 static void pace_frame_if_capped() {
     static int cap = -2;
+    static int spin_us = 50;
     if (cap == -2) {
         const char* ovr = getenv("HP_FPS_LIMIT");
         if (ovr && *ovr) {
@@ -710,25 +719,33 @@ static void pace_frame_if_capped() {
             const char* e = getenv("W64_FPS_CAP");
             cap = (e && *e) ? atoi(e) : 0;
         }
-        if (cap > 0) w64_log("[dxgi] frame pacer active: %d fps (%.2f ms)", cap, 1000.0 / cap);
+        const char* sp = getenv("HP_PACER_SPIN_US");
+        if (sp && *sp) spin_us = atoi(sp);
+        if (spin_us < 0) spin_us = 0;
+        if (spin_us > 1000) spin_us = 1000;
+        if (cap > 0) w64_log("[dxgi] frame pacer active: %d fps (%.2f ms), spin %d us (HP_PACER_SPIN_US)",
+                             cap, 1000.0 / cap, spin_us);
     }
     if (cap <= 0) return;
     static uint64_t next_ns = 0;
     const uint64_t period_ns = 1000000000ull / (uint64_t)cap;
+    const uint64_t spin_ns = (uint64_t)spin_us * 1000ull;
     uint64_t now = mono_ns();
     if (next_ns == 0 || now > next_ns + period_ns) {
         next_ns = now + period_ns;
         return;
     }
-    if (now < next_ns) {
-        if (next_ns - now > 600000ull) {
-            uint64_t wake = next_ns - 400000ull;
+    while ((now = mono_ns()) < next_ns) {
+        uint64_t remain_ns = next_ns - now;
+        if (remain_ns > spin_ns) {
+            uint64_t wake = next_ns - spin_ns;
             struct timespec ts;
             ts.tv_sec = (time_t)(wake / 1000000000ull);
             ts.tv_nsec = (long)(wake % 1000000000ull);
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
-        }
-        while ((now = mono_ns()) < next_ns) {
+            int rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+            if (rc != 0 && rc != EINTR) break; /* never busy-wait on a sleep error */
+            /* EINTR / early wake: loop re-checks and sleeps again if needed. */
+        } else {
 #if defined(__aarch64__)
             __asm__ __volatile__("yield" ::: "memory");
 #endif

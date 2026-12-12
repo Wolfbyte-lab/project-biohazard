@@ -9,10 +9,6 @@
 //                            the Mali auto-pick above. Set by the launcher (Re7Activity).
 //   - RE2_VK_DRIVER_DIR + RE2_VK_DRIVER_LIB : Load user-imported custom Vulkan driver (.zip/.so)
 //                            via libadrenotools with safe automatic fallback to System Vulkan.
-//   - RE2_VK_WRAPPER=1     : Optional, default off. With a resolved custom driver, first try
-//                            the bundled libvulkan_wrapper.so (ADRENOTOOLS_DRIVER_PATH/NAME +
-//                            ADRENOTOOLS_HOOKS_PATH); any failure falls back to the normal
-//                            adrenotools flow below with no driver-failed marker.
 //
 // Two-stage SELinux-safe GPU detection: /sys/class/kgsl/kgsl-3d0/gpu_model with fallback through
 // system libvulkan.so -> vkGetPhysicalDeviceProperties (vendorID == 0x5143).
@@ -331,47 +327,6 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         }
         return nullptr;
     };
-
-    /* Optional Vulkan wrapper (RE2_VK_WRAPPER=1, default off): only with a
-     * resolved CUSTOM driver (imported or Mali auto-pick). The wrapper .so
-     * lives next to libmain (hooks dir) and finds the real driver through
-     * the ADRENOTOOLS_* env vars, which must be set before dlopen. Success
-     * keeps the env vars set; any failure unsets them, logs, and falls
-     * through to the normal adrenotools flow WITHOUT a driver-failed
-     * marker (a missing/broken wrapper is not a driver failure). With the
-     * pref off this block never runs and the path is identical to before. */
-    const char* wrapperEnv = std::getenv("RE2_VK_WRAPPER");
-    if (isCustom && wrapperEnv && std::strcmp(wrapperEnv, "1") == 0) {
-        std::string wrapperPath = hooks + "libvulkan_wrapper.so";
-        setenv("ADRENOTOOLS_DRIVER_PATH", drvDir.c_str(), 1);
-        setenv("ADRENOTOOLS_DRIVER_NAME", drvLib.c_str(), 1);
-        setenv("ADRENOTOOLS_HOOKS_PATH", hooks.c_str(), 1);
-        void* wh = dlopen(wrapperPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-        void* wfn = wh ? resolveGipa(wh) : nullptr;
-        std::string wDevName;
-        if (wfn && probeVulkanDriverHasAdapter(wfn, &wDevName)) {
-            g_vk_gipa = wfn;
-            std::string full = drvDir + drvLib;
-            setSummary("Vulkan driver: Custom '%s' via wrapper (libvulkan_wrapper.so, %s, gpu='%s')",
-                customName.empty() ? drvLib.c_str() : customName.c_str(),
-                full.c_str(), detectedGpu.c_str());
-            return; /* handle intentionally kept open, like the probed path below */
-        }
-        if (!wh) {
-            const char* err = dlerror();
-            __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
-                "Vulkan wrapper: dlopen %s failed: %s (falling back to adrenotools)",
-                wrapperPath.c_str(), err ? err : "unknown error");
-        } else {
-            __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
-                "Vulkan wrapper: %s did not resolve/probe an adapter (falling back to adrenotools)",
-                wrapperPath.c_str());
-            dlclose(wh);
-        }
-        unsetenv("ADRENOTOOLS_DRIVER_PATH");
-        unsetenv("ADRENOTOOLS_DRIVER_NAME");
-        unsetenv("ADRENOTOOLS_HOOKS_PATH");
-    }
 
     void* h = nullptr;
     void* fn = nullptr;

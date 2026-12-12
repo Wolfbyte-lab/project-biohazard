@@ -7,7 +7,7 @@
 
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::SeNtFn64;
-use crate::lower::{arm_tso_mode, host_arm64_caps, patch_relocs, CompiledCode};
+use crate::lower::{arm_tso_mode, host_arm64_caps, narrow_reload_enabled, patch_relocs, CompiledCode};
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -15,8 +15,13 @@ use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const CACHE_MAGIC: &[u8; 8] = b"RE2JIT04";
-pub const CACHE_VERSION: u32 = 4;
+pub const CACHE_MAGIC: &[u8; 8] = b"RE2JIT05";
+/// v5: narrow register reload (disp-04 + cc-07) changes generated code.
+/// The reload mode also rides in every cache filename as `-r{0,1}`
+/// (1 = narrow, 0 = `W64_JIT_FULL_RELOAD=1`), like `-t{tso}`, so an A/B
+/// with the kill-switch never loads code compiled for the other mode and
+/// both caches survive side by side.
+pub const CACHE_VERSION: u32 = 5;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 /// Bump when helper semantics change without HELPER_COUNT changing. The mutable
 /// cache filename carries both values so incompatible caches never share a file.
@@ -406,7 +411,7 @@ fn write_cache_header(file: &mut File, pe_size: u64) -> std::io::Result<()> {
 }
 
 /// Find the highest-capability compatible bundled AOT file in `dir`:
-/// `re2jit-v{CACHE_VERSION}-{arch}-aot-c{aot_caps}-t{tso}-{pe_sha16}.bin`
+/// `re2jit-v{CACHE_VERSION}-{arch}-aot-c{aot_caps}-t{tso}-r{reload}-{pe_sha16}.bin`
 /// where `(aot_caps & host_caps) == aot_caps` (so portable `c0` bundles load on all ARM64 devices,
 /// while `c7` bundles load on LSE+FP16+DotProd devices and fall back cleanly on older CPUs).
 fn find_compatible_aot_bundle(
@@ -417,7 +422,7 @@ fn find_compatible_aot_bundle(
     pe_sha16: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c");
-    let suffix = format!("-t{tso}-{pe_sha16}.bin");
+    let suffix = format!("-t{tso}-r{}-{pe_sha16}.bin", u32::from(narrow_reload_enabled()));
     let mut best: Option<(u32, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -548,10 +553,12 @@ impl DiskCache {
         //    Lazy-JIT code never overwrites AOT or wastes hundreds of MiB of RWX RAM / swap).
         //    The filename carries HELPER_COUNT/HELPER_ABI: a build with different helpers
         //    gets its own file instead of truncating the previous cache to 24 bytes.
+        let reload = u32::from(narrow_reload_enabled());
         let mut path = dir.join(format!(
-            "re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-h{HELPER_COUNT}a{HELPER_ABI}-{pe_sha16}.bin"
+            "re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-r{reload}-h{HELPER_COUNT}a{HELPER_ABI}-{pe_sha16}.bin"
         ));
-        let legacy_path = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-{pe_sha16}.bin"));
+        let legacy_path =
+            dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-r{reload}-{pe_sha16}.bin"));
         let skip_existing = aot_loaded > 0;
         let res = if !path.exists() && legacy_path.exists() {
             // One-time migration from the pre-helper-count filename. A compatible
@@ -793,6 +800,7 @@ mod tests {
             "other"
         };
         let tso = arm_tso_mode();
+        let reload = u32::from(narrow_reload_enabled());
         let sha16 = "766387df4077a58c";
         let pe_size = 0x9bba000u64;
         let mk_dummy = || CompiledCode {
@@ -801,7 +809,7 @@ mod tests {
         };
 
         // Portable c0 AOT bundle matches any host_caps (0, 1, 7, ...)
-        let aot_c0 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c0-t{tso}-{sha16}.bin"));
+        let aot_c0 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c0-t{tso}-r{reload}-{sha16}.bin"));
         let written = write_aot_bundle(
             &aot_c0,
             pe_size,
@@ -811,7 +819,7 @@ mod tests {
         assert!(written > 24);
 
         // Caps compatibility logic: c7 requires host_caps & 7 == 7, c0 matches any host_caps
-        let aot_c7 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c7-t{tso}-{sha16}.bin"));
+        let aot_c7 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c7-t{tso}-r{reload}-{sha16}.bin"));
         write_aot_bundle(&aot_c7, pe_size, &[(0x14000_3000, 0, mk_dummy())]).unwrap();
         assert_eq!(find_compatible_aot_bundle(&dir, arch, 0, tso, sha16), Some(aot_c0.clone()));
         assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16), Some(aot_c7.clone()));
@@ -872,10 +880,11 @@ mod tests {
         let good = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![] };
         let bad = CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![(0, 999)] };
         let legacy = dir.join(format!(
-            "re2jit-v{CACHE_VERSION}-{}-c{}-t{}-{sha16}.bin",
+            "re2jit-v{CACHE_VERSION}-{}-c{}-t{}-r{}-{sha16}.bin",
             test_arch(),
             host_arm64_caps(),
-            arm_tso_mode()
+            arm_tso_mode(),
+            u32::from(narrow_reload_enabled())
         ));
         write_manual_cache(
             &legacy,
@@ -901,10 +910,11 @@ mod tests {
         let sha16 = "fedcba9876543210";
         let pe_size = 0x1234_5000u64;
         let path = dir.join(format!(
-            "re2jit-v{CACHE_VERSION}-{}-c{}-t{}-h{HELPER_COUNT}a{HELPER_ABI}-{sha16}.bin",
+            "re2jit-v{CACHE_VERSION}-{}-c{}-t{}-r{}-h{HELPER_COUNT}a{HELPER_ABI}-{sha16}.bin",
             test_arch(),
             host_arm64_caps(),
-            arm_tso_mode()
+            arm_tso_mode(),
+            u32::from(narrow_reload_enabled())
         ));
         fs::write(&path, b"not a cache at all, preserve me").unwrap();
         let arena = WxArena::new();

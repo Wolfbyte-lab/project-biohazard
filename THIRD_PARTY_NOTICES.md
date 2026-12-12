@@ -24,11 +24,6 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: zlib/libpng License
 - **Usage**: Optional switchable Direct3D 11 & DXGI translation backend (`libhp_dxvk_1103.so`, "1.10.3-async") with this project's async pipeline compilation.
 
-## FristOneRR Vulkan Wrapper (v3.1.0)
-- **Project**: <https://github.com/FristOneRR-Admin/FristOneRR-Wrapperv1>, based on leegao/bionic-vulkan-wrapper (Mesa)
-- **License**: MIT License
-- **Usage**: Optional bundled Vulkan wrapper (`libvulkan_wrapper.so`), preference-gated and off by default; fetched and hash-verified at build time, never committed.
-
 ## SDL3 (3.2.12)
 - **Project**: <https://github.com/libsdl-org/SDL>
 - **License**: zlib License

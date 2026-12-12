@@ -17,6 +17,56 @@ use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+/// Staging batch caps (see `find_or_compile`): bound the extra stall a
+/// single demand-miss can add while filling one packed page with
+/// not-yet-compiled `.pdata` neighbors. Whichever cap hits first flushes
+/// the batch; the demanded function is always first in the batch and is
+/// published by that same flush, so it never waits for a later one.
+const STAGING_MAX_FUNCS: usize = 24;
+const STAGING_MAX_SCAN: usize = 256;
+const STAGING_MAX_SPEC_INSNS: usize = 8192;
+const STAGING_MAX_SPEC_ONE_INSNS: usize = 1024;
+const STAGING_SPEC_BUDGET_MS: u128 = 3;
+
+/// Staging target in bytes, from `W64_JIT_STAGING` (read once, logged once):
+/// unset/`1` = one host page (16 KiB on the target device, so a full batch
+/// packs into a single page instead of one page per function), `0` = off
+/// (exact old `emit_live` page-per-function path), any other number =
+/// explicit byte target clamped to [4 KiB, 256 KiB].
+fn staging_target_bytes(page_size: usize) -> usize {
+    static TARGET: OnceLock<usize> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let raw = std::env::var("W64_JIT_STAGING").unwrap_or_default();
+        let target = match raw.trim() {
+            "" | "1" => page_size,
+            "0" => 0,
+            other => other
+                .parse::<usize>()
+                .map(|v| v.clamp(4096, 256 * 1024))
+                .unwrap_or(page_size),
+        };
+        eprintln!(
+            "[jit] staging mode={} target_bytes={} page_size={} (W64_JIT_STAGING={raw:?}; 0=emit_live page-per-function)",
+            if target == 0 { "off" } else { "batch" },
+            target,
+            page_size
+        );
+        target
+    })
+}
+
+/// One function staged in heap (RW, non-executable) waiting for the batch
+/// publish. `unpatched` is kept only for speculative neighbors so their
+/// disk-cache record is appended after a successful publish, in the exact
+/// same record format as a demanded compile (cache format unchanged).
+struct StagedFn {
+    va: u64,
+    has_eh: bool,
+    patched: Vec<u8>,
+    unpatched: Option<lower::CompiledCode>,
+}
 
 struct JitEngine {
     images: RwLock<Vec<MappedPe>>,
@@ -26,6 +76,11 @@ struct JitEngine {
     cache: RwLock<Option<DiskCache>>,
     compiled_count: AtomicU64,
     cache_loaded_count: AtomicU64,
+    staging_batches: AtomicU64,
+    staging_funcs: AtomicU64,
+    staging_spec_funcs: AtomicU64,
+    staging_bytes: AtomicU64,
+    staging_pages_saved_est: AtomicU64,
 }
 
 impl JitEngine {
@@ -38,6 +93,11 @@ impl JitEngine {
             cache: RwLock::new(None),
             compiled_count: AtomicU64::new(0),
             cache_loaded_count: AtomicU64::new(0),
+            staging_batches: AtomicU64::new(0),
+            staging_funcs: AtomicU64::new(0),
+            staging_spec_funcs: AtomicU64::new(0),
+            staging_bytes: AtomicU64::new(0),
+            staging_pages_saved_est: AtomicU64::new(0),
         }
     }
 
@@ -93,22 +153,183 @@ impl JitEngine {
             return None;
         }
 
-        // Concurrent-safe W^X emit: never toggles PROT_EXEC off any page with live code.
-        let ptr = match self.arena.emit_live(&patched) {
+        // Staging batch publish (default) vs page-per-function emit_live.
+        // A pure demand staging queue cannot pack anything here: the caller
+        // executes the function as soon as find_or_compile returns, so
+        // "flush when a thread needs it" would flush a batch of one, and
+        // "wait until the batch fills" would stall gameplay (worst case
+        // serially, one timeout per new function in a call chain). Instead
+        // the batch is filled speculatively, under the compile_lock we
+        // already hold, with the next not-yet-compiled `.pdata` neighbors
+        // of the demanded function, then flushed immediately: the demanded
+        // function never waits for a future batch, neighbors that get
+        // called later are already packed, and neighbors never called cost
+        // only their packed bytes (not a page each). If every neighbor is
+        // already compiled (warm area) the batch is just the demanded
+        // function in a fresh sealed page: same RSS as emit_live, no worse.
+        let target_bytes = staging_target_bytes(self.arena.page_size());
+        if target_bytes == 0 || patched.len() >= target_bytes {
+            // Kill-switch off, or the function already fills the target on
+            // its own (packing gain ~0): exact old path.
+            return self.publish_live(target, has_eh, &patched, decoded.instructions.len());
+        }
+
+        let aligned = |n: usize| (n + 15) & !15;
+        let mut batch: Vec<StagedFn> = vec![StagedFn {
+            va: target,
+            has_eh,
+            patched,
+            unpatched: None, // demanded record already appended above
+        }];
+        let mut batch_bytes = aligned(batch[0].patched.len());
+        let spec_start = Instant::now();
+        let mut spec_insns = 0usize;
+        let mut scanned = 0usize;
+        // First `.pdata` entry strictly after the demanded VA; ranges are
+        // sorted and non-overlapping, so these are distinct functions.
+        let start_idx = pe.pdata.partition_point(|&(lo, _)| lo <= target);
+        for &(va, _hi) in pe.pdata.iter().skip(start_idx) {
+            if batch.len() >= STAGING_MAX_FUNCS
+                || batch_bytes >= target_bytes
+                || scanned >= STAGING_MAX_SCAN
+                || spec_start.elapsed().as_millis() >= STAGING_SPEC_BUDGET_MS
+            {
+                break;
+            }
+            scanned += 1;
+            if va == target || self.nt_table.contains_quiet(va) {
+                continue;
+            }
+            let Ok(dec) = decoder::decode_function(pe, va, 0) else {
+                continue;
+            };
+            let n_insns = dec.instructions.len();
+            if n_insns > STAGING_MAX_SPEC_ONE_INSNS
+                || spec_insns + n_insns > STAGING_MAX_SPEC_INSNS
+            {
+                continue;
+            }
+            let Ok(comp) = lower::compile_function(&dec, 0, true) else {
+                continue;
+            };
+            let mut bytes = comp.bytes.clone();
+            if lower::patch_relocs(&mut bytes, &comp.relocs).is_err() {
+                continue;
+            }
+            spec_insns += n_insns;
+            batch_bytes += aligned(bytes.len());
+            batch.push(StagedFn {
+                va,
+                has_eh: pe.is_eh_entry(va),
+                patched: bytes,
+                unpatched: Some(comp),
+            });
+        }
+
+        // Publish: heap staging (RW) -> fresh page-aligned arena pages
+        // flipped RW -> copy -> RX + icache flush inside emit_batch, which
+        // seals the tail page. No page holding published code is ever
+        // flipped, and no table entry points into staging or into a page
+        // in transition: insert_tagged (Release) runs only after the RX
+        // flip, so lock-free lookup sees either nothing (and waits on
+        // compile_lock, then re-checks) or a complete executable pointer.
+        let slices: Vec<&[u8]> = batch.iter().map(|f| f.patched.as_slice()).collect();
+        let ptrs = match self.arena.emit_batch(&slices) {
+            Ok(p) => p,
+            Err(e) => {
+                // Speculative neighbors are dropped unpublished (and not
+                // appended to the disk cache); the demanded function falls
+                // back to the old page-per-function path.
+                eprintln!(
+                    "[jit] staging emit_batch failed target=0x{target:x} batch={} err={e}; falling back to emit_live",
+                    batch.len()
+                );
+                return self.publish_live(
+                    target,
+                    has_eh,
+                    &batch[0].patched,
+                    decoded.instructions.len(),
+                );
+            }
+        };
+        let page = self.arena.page_size() as u64;
+        let live_pages: u64 = batch
+            .iter()
+            .map(|f| (f.patched.len() as u64 + page - 1) / page)
+            .sum();
+        let packed_pages = (batch_bytes as u64 + page - 1) / page;
+        for (f, ptr) in batch.iter().zip(ptrs.iter()) {
+            let func: SeNtFn64 = unsafe { core::mem::transmute(*ptr) };
+            self.nt_table.insert_tagged(f.va, func, f.has_eh);
+        }
+        // Persist speculative neighbors in the unchanged cache format, now
+        // that they are published; next boot loads them packed as usual.
+        if batch.len() > 1 {
+            if let Ok(cache_guard) = self.cache.read() {
+                if let Some(ref dc) = *cache_guard {
+                    for f in batch.iter().skip(1) {
+                        if let Some(comp) = &f.unpatched {
+                            dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp);
+                        }
+                    }
+                }
+            }
+        }
+        self.staging_batches.fetch_add(1, Ordering::Relaxed);
+        self.staging_funcs
+            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        self.staging_spec_funcs
+            .fetch_add((batch.len() - 1) as u64, Ordering::Relaxed);
+        self.staging_bytes
+            .fetch_add(batch_bytes as u64, Ordering::Relaxed);
+        self.staging_pages_saved_est.fetch_add(
+            live_pages.saturating_sub(packed_pages),
+            Ordering::Relaxed,
+        );
+        let prev = self
+            .compiled_count
+            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        let n = prev + batch.len() as u64;
+        if n <= 8 || prev == 0 || prev.leading_zeros() != n.leading_zeros() {
+            eprintln!(
+                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={} staging_batches={} staging_funcs={} staging_spec={} staging_bytes={} staging_pages_saved_est={}",
+                decoded.instructions.len(),
+                batch[0].patched.len(),
+                has_eh as u8,
+                self.staging_batches.load(Ordering::Relaxed),
+                self.staging_funcs.load(Ordering::Relaxed),
+                self.staging_spec_funcs.load(Ordering::Relaxed),
+                self.staging_bytes.load(Ordering::Relaxed),
+                self.staging_pages_saved_est.load(Ordering::Relaxed),
+            );
+        }
+        let func: SeNtFn64 = unsafe { core::mem::transmute(ptrs[0]) };
+        Some((func, has_eh))
+    }
+
+    /// Old page-per-function publish, kept as kill-switch/fallback path.
+    /// Concurrent-safe W^X emit: never toggles PROT_EXEC off any page with
+    /// live code (emit_live always starts on an unused page).
+    fn publish_live(
+        &self,
+        target: u64,
+        has_eh: bool,
+        patched: &[u8],
+        insns: usize,
+    ) -> Option<(SeNtFn64, bool)> {
+        let ptr = match self.arena.emit_live(patched) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[jit] arena_err target=0x{target:x} err={e}");
                 return None;
             }
         };
-
         let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
         self.nt_table.insert_tagged(target, func, has_eh);
         let n = self.compiled_count.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || (n & (n - 1)) == 0 {
             eprintln!(
-                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={}",
-                decoded.instructions.len(),
+                "[jit] compiled count={n} target=0x{target:x} insns={insns} bytes={} eh={}",
                 patched.len(),
                 has_eh as u8
             );

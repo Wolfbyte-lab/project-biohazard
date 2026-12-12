@@ -49,6 +49,7 @@
     <string name="setting_fps_hud">FPS-HUD: %1$s</string>
     <string name="setting_turbo">Adreno-Turbo: %1$s</string>
     <string name="setting_perf_log">Telemetrie-Log: %1$s</string>
+    <string name="setting_jit_compat">JIT-Kompatibilitätsmodus: %1$s</string>
     <string name="setting_cpu_cores">CPU-Kerne: %1$s</string>
     <string name="setting_shader_threads">Shader-Threads: %1$s</string>
     <string name="setting_aspect">Seitenverhältnis: %1$s</string>
@@ -67,7 +68,6 @@
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
     <string name="dxvk_1103_async">1.10.3 (Async)</string>
-    <string name="setting_vk_wrapper">Vulkan-Wrapper: %1$s</string>
     <string name="setting_vram">VRAM-Budget: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>

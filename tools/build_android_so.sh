@@ -42,12 +42,8 @@ fi
 if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
   cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
 fi
-# FristOneRR wrapper: optional (fetch may legitimately fail), copied
-# unstripped like Turnip; absence is handled by the native fallback.
-if [ -f "$ROOT/third_party/wrapper/libvulkan_wrapper.so" ]; then
-  cp "$ROOT/third_party/wrapper/libvulkan_wrapper.so" "$J/libvulkan_wrapper.so"
-  echo "bundled libvulkan_wrapper.so (FristOneRR v3.1.0)"
-else
-  echo "note: no libvulkan_wrapper.so bundled (wrapper fetch skipped/failed)"
-fi
+# The FristOneRR Vulkan wrapper was removed in 0.4.4 (its .so never loaded
+# inside this APK). Drop any stale copy a pre-0.4.4 local build left in
+# jniLibs so it can never be packaged again.
+rm -f "$J/libvulkan_wrapper.so"
 ls -lh "$J"

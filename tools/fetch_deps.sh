@@ -4,7 +4,6 @@
 #   - DXVK 1.10.3 (zlib, doitsujin/dxvk tag v1.10.3) for the 1.10.3-async
 #     backend; its native layer is grafted from dxvk-native by
 #     gfx/dxvk/prepare_1103.py
-#   - FristOneRR Vulkan wrapper v3.1.0 (MIT, optional; see below)
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
@@ -107,37 +106,6 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
     python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith(".so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" turnip/libvulkan_turnip.so
   else
     echo "warning: could not fetch Turnip ZIP; building without bundled Turnip"
-  fi
-  rm -f "$TMPZIP"
-fi
-
-# FristOneRR Vulkan wrapper v3.1.0 (optional, preference-gated at runtime
-# and off by default): libvulkan_wrapper.so is packaged so it can be tested,
-# but a failed download or hash mismatch must NOT fail the build -- the
-# native side falls back to the current driver path when it is absent.
-# Hashes are the ones published with the v3.1.0 release. A downloaded file
-# whose hash diverges is deleted, never packaged unverified.
-WRAPPER_ZIP_SHA256=006fc3d4a48f765b1442e7542f47c58a8ccbb2f63761bed1f943d260a0d6f063
-WRAPPER_SO_SHA256=d4aaa03f0f354c3dcbcbc52cd2dfa6899770ba839f3129267eb9894dd1885298
-wrapper_so_ok() {
-  [ -f wrapper/libvulkan_wrapper.so ] && \
-    [ "$(sha256sum wrapper/libvulkan_wrapper.so | cut -d' ' -f1)" = "$WRAPPER_SO_SHA256" ]
-}
-if wrapper_so_ok; then
-  echo "FristOneRR wrapper v3.1.0 already present (sha256 ok)"
-else
-  rm -f wrapper/libvulkan_wrapper.so
-  echo "fetch FristOneRR wrapper v3.1.0"
-  mkdir -p wrapper
-  TMPZIP=$(mktemp /tmp/wrapper.XXXXXX.zip)
-  if curl -fsSL -o "$TMPZIP" "https://github.com/FristOneRR-Admin/FristOneRR-Wrapperv1/releases/download/v3.1.0/FristOneRR-Wrapper.zip" \
-     && [ "$(sha256sum "$TMPZIP" | cut -d' ' -f1)" = "$WRAPPER_ZIP_SHA256" ] \
-     && python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith("libvulkan_wrapper.so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" wrapper/libvulkan_wrapper.so \
-     && wrapper_so_ok; then
-    echo "FristOneRR wrapper v3.1.0 ready (zip + .so sha256 ok)"
-  else
-    echo "warning: could not fetch/verify FristOneRR wrapper v3.1.0; building without wrapper"
-    rm -f wrapper/libvulkan_wrapper.so
   fi
   rm -f "$TMPZIP"
 fi

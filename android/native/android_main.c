@@ -808,17 +808,33 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 tbdr_safe ? "False" : "True",
                 frame_q);
             if (is_dxvk_269) {
+                /* 2.6.9-gplall only: framepacer + minSwapchainLatency exist
+                 * here (prepare_269.py patches dxvk_presenter.cpp's
+                 * options.minSwapchainLatency bool and dxvk_device.cpp
+                 * includes framepacer/dxvk_framepacer.h). Neither key is
+                 * emitted for 1.9.2/1.10.3: their prepare scripts have no
+                 * framepacer/minSwapchainLatency at all, and an unknown or
+                 * low-latency pacing mode is a crash risk on Mali.
+                 * framePace pinned to the safe "max-frame-latency" (the
+                 * gplall default since 2.6.8; "low-latency" can crash on
+                 * mobile GPUs without 64-bit timestamps).
+                 * minSwapchainLatency is a BOOL in DXVK, not a count: the
+                 * old code wrote the FrameQ integer (2/3 = undefined parse).
+                 * True only at FrameQ=1 (minimum swapchain images, the
+                 * proven default path); FrameQ 2/3 keep the extra image
+                 * their deeper queue can use. */
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = %s\n"
                     "dxvk.enableAsync = %s\n"
                     "dxvk.gplAsyncCache = %s\n"
                     "dxvk.numCompilerThreads = %d\n"
-                    "dxvk.minSwapchainLatency = %d\n",
+                    "dxvk.framePace = \"max-frame-latency\"\n"
+                    "dxvk.minSwapchainLatency = %s\n",
                     gpl_on ? "Auto" : "False",
                     async_on ? "True" : "False",
                     (async_on && gpl_on) ? "True" : "False",
                     compiler_threads,
-                    frame_q);
+                    frame_q == 1 ? "True" : "False");
             } else if (is_dxvk_1103) {
                 /* 1.10.3+async (dxvk-async fork): only keys that branch
                  * supports. No GPL keys (no enableGraphicsPipelineLibrary /
@@ -833,6 +849,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
+            w64_log("[dxvk] conf: backend=%s frameQ=%d framePace=%s minSwapchainLatency=%s",
+                    hp_dxvk_backend_name(), frame_q,
+                    is_dxvk_269 ? "max-frame-latency" : "(not emitted)",
+                    is_dxvk_269 ? (frame_q == 1 ? "True" : "False") : "(not emitted)");
         }
     }
 

@@ -10,7 +10,7 @@
 use re2jit::cache::{AotBundleWriter, CACHE_VERSION, FLAG_EH};
 use re2jit::decoder::{decode_function, MappedPe};
 use re2jit::lower::{
-    aarch64_android_isa_with_caps, compile_function_for_isa_with_tso, CompiledCode,
+    aarch64_android_isa_with_caps, compile_function_for_isa_with_tso, narrow_reload_enabled, CompiledCode,
 };
 use re2jit::sha256::sha256_hex_prefix;
 use std::collections::BTreeSet;
@@ -266,7 +266,8 @@ fn main() {
     );
 
     let out_file = out_dir.join(format!(
-        "re2jit-v{CACHE_VERSION}-aarch64-aot-c{caps}-t{tso}-{pe_sha16}.bin"
+        "re2jit-v{CACHE_VERSION}-aarch64-aot-c{caps}-t{tso}-r{}-{pe_sha16}.bin",
+        u32::from(narrow_reload_enabled())
     ));
     let writer = Mutex::new(AotBundleWriter::create(&out_file, pe_size).unwrap_or_else(|e| {
         eprintln!("[re2-aot] ERROR creating {}: {e}", out_file.display());

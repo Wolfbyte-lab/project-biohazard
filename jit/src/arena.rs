@@ -138,6 +138,24 @@ impl CodeTable {
         self.fallback.lock().unwrap().get(&target).copied()
     }
 
+    /// Quiet membership probe for the staging neighbor scan: same slot walk
+    /// as `get_tagged` but touches neither the thread L1 nor the lookup
+    /// telemetry counters, so speculative checks never distort `[sys] l1=`.
+    pub fn contains_quiet(&self, target: u64) -> bool {
+        let h = Self::hash(target);
+        for probe in 0..8 {
+            let slot = &self.slots[(h + probe) & CACHE_MASK];
+            let k = slot.target.load(Ordering::Relaxed);
+            if k == target {
+                return slot.fn_ptr.load(Ordering::Acquire) as usize != 0;
+            }
+            if k == 0 {
+                return false;
+            }
+        }
+        self.fallback.lock().unwrap().contains_key(&target)
+    }
+
     pub fn insert_tagged(&self, target: u64, func: SeNtFn64, has_eh: bool) {
         let raw = (func as usize) | (has_eh as usize);
         let ptr_val = raw as *mut u8;
@@ -226,6 +244,10 @@ impl WxArena {
         }
     }
 
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
     fn alloc_slab(&self, min_size: usize) -> Result<Slab, String> {
         let size = (min_size.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
         let p = unsafe {
@@ -291,8 +313,18 @@ impl WxArena {
         Ok(dst)
     }
 
-    /// Batch-emit many compiled functions at startup (single RW -> RX mprotect per 4 MiB slab).
-    /// Eliminates hundreds of thousands of mprotect syscalls when loading large AOT bundles.
+    /// Batch-emit many compiled functions packed back-to-back (single
+    /// RW -> RX mprotect per slab chunk). Used at startup for cache/AOT
+    /// load and, since the staging change, for in-session lazy batches.
+    ///
+    /// Concurrent-safe in-session: every chunk starts on a fresh page
+    /// boundary and the tail page is sealed (`used` rounded up to a page),
+    /// so the RW flip only ever touches pages that hold no published code.
+    /// A thread executing an earlier function can therefore never hit a
+    /// page that lost PROT_EXEC. Cost vs the old boot-only packing: less
+    /// than one page of tail waste per chunk (negligible for the ~16 MiB
+    /// cache-load chunks, and exactly the waste the staging batch size is
+    /// chosen to amortize in-session).
     pub fn emit_batch(&self, slices: &[&[u8]]) -> Result<Vec<*const u8>, String> {
         let mut out = Vec::with_capacity(slices.len());
         if slices.is_empty() {
@@ -305,16 +337,20 @@ impl WxArena {
             if first_need == 0 {
                 return Err("empty machine code in batch".into());
             }
+            // Fresh page boundary: never share a page with live code.
+            let aligned_used = |used: usize| {
+                (used + self.page_size - 1) & !(self.page_size - 1)
+            };
             let has_room = slabs
                 .last()
-                .map(|s| s.used + first_need <= s.len)
+                .map(|s| aligned_used(s.used) + first_need <= s.len)
                 .unwrap_or(false);
             if !has_room {
                 let slab = self.alloc_slab(first_need)?;
                 slabs.push(slab);
             }
             let slab = slabs.last_mut().unwrap();
-            let batch_start = slab.used;
+            let batch_start = aligned_used(slab.used);
             let mut cursor = batch_start;
             let mut end_idx = idx;
             while end_idx < slices.len() {
@@ -349,7 +385,9 @@ impl WxArena {
                 return Err("batch mprotect RX failed".into());
             }
             clear_icache(unsafe { slab.base.add(batch_start) }, cursor - batch_start);
-            slab.used = cursor;
+            // Seal the tail page: its remainder is never written again, so
+            // no later emit can flip a page containing this live code to RW.
+            slab.used = (cursor + self.page_size - 1) & !(self.page_size - 1);
             idx = end_idx;
         }
         Ok(out)
