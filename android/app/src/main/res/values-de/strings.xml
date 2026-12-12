@@ -66,6 +66,8 @@
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
+    <string name="dxvk_1103_async">1.10.3 (Async)</string>
+    <string name="setting_vk_wrapper">Vulkan-Wrapper: %1$s</string>
     <string name="setting_vram">VRAM-Budget: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>

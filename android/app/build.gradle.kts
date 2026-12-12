@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.re7recomp"
         minSdk = 29
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.4.2-mali1"
+        versionCode = 29
+        versionName = "0.4.3-mali1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -22,6 +22,9 @@ android {
             /* Preserve patchelf-patched .dynstr PT_LOAD alignment on prebuilt Turnip;
              * AGP's llvm-strip shifts .dynstr offset and breaks dlopen on Android 15/16. */
             keepDebugSymbols += "**/libvulkan_turnip.so"
+            /* Same reason as Turnip above: AGP strip can break dlopen of the
+             * optional Vulkan wrapper; keep its symbols/debug info intact. */
+            keepDebugSymbols += "**/libvulkan_wrapper.so"
         }
     }
     androidResources {

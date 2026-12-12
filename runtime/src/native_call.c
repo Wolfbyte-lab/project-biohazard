@@ -117,25 +117,64 @@ static int phdr_dxvk_cb(struct dl_phdr_info *info, size_t size, void *data)
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
 {
     if (g_dxvk) return 0;
-    int want_269 = (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")));
-    const char *first = want_269 ? "libhp_dxvk_269.so" : "libhp_dxvk_192.so";
-    const char *fallback = want_269 ? "libhp_dxvk_192.so" : NULL;
+    /* Parse the request explicitly, most specific first: "1.10.3-async" must
+     * never fall through to the 1.9.2 default just because it starts with
+     * '1'. Unknown/empty requests keep the historical 1.9.2 default. */
+    const char *requested = "libhp_dxvk_192.so";
+    if (ver && (strstr(ver, "1.10") || strstr(ver, "1103") || strstr(ver, "async1103")))
+        requested = "libhp_dxvk_1103.so";
+    else if (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")))
+        requested = "libhp_dxvk_269.so";
+    /* Candidates in order: requested, then 2.6.9, then 1.9.2 (deduplicated).
+     * A candidate is only accepted after dlopen + dlsym + get_fn() all
+     * validate; bind_host is called once, on the accepted backend only. */
+    const char *order[3] = { requested, "libhp_dxvk_269.so", "libhp_dxvk_192.so" };
+    const char *candidates[3];
+    int ncand = 0;
+    for (int i = 0; i < 3; i++) {
+        int seen = 0;
+        for (int j = 0; j < ncand; j++)
+            if (!strcmp(candidates[j], order[i])) seen = 1;
+        if (!seen) candidates[ncand++] = order[i];
+    }
+    w64_log("[dxvk-loader] requested backend '%s' -> %s (%d candidate(s) with fallback)",
+            ver ? ver : "(null)", requested, ncand);
 
-    g_dxvk_dl = dlopen(first, RTLD_NOW | RTLD_LOCAL);
-    if (!g_dxvk_dl) {
-        w64_log("[dxvk-loader] failed to load %s: %s", first, dlerror());
-        if (fallback) {
-            w64_log("[dxvk-loader] falling back to %s", fallback);
-            g_dxvk_dl = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
+    const char *loaded_file = NULL;
+    for (int i = 0; i < ncand && !g_dxvk; i++) {
+        const char *file = candidates[i];
+        if (i > 0)
+            w64_log("[dxvk-loader] falling back to %s", file);
+        void *dl = dlopen(file, RTLD_NOW | RTLD_LOCAL);
+        if (!dl) {
+            const char *err = dlerror();
+            w64_log("[dxvk-loader] candidate %s failed: dlopen: %s",
+                    file, err ? err : "unknown error");
+            continue;
         }
+        hp_dxvk_get_backend_fn get_fn =
+            (hp_dxvk_get_backend_fn)dlsym(dl, "hp_dxvk_get_backend");
+        if (!get_fn) {
+            const char *err = dlerror();
+            w64_log("[dxvk-loader] candidate %s failed: hp_dxvk_get_backend missing: %s",
+                    file, err ? err : "unknown error");
+            dlclose(dl);
+            continue;
+        }
+        const hp_dxvk_backend_t *backend = get_fn();
+        if (!backend || !backend->bind_host) {
+            w64_log("[dxvk-loader] candidate %s failed: get_fn returned %s",
+                    file, backend ? "backend without bind_host" : "NULL");
+            dlclose(dl);
+            continue;
+        }
+        g_dxvk = backend;
+        g_dxvk_dl = dl;
+        loaded_file = file;
     }
-    if (!g_dxvk_dl) {
-        w64_log("[dxvk-loader] FATAL: no DXVK backend available (%s)", dlerror());
-        return -1;
-    }
-    hp_dxvk_get_backend_fn get_fn = (hp_dxvk_get_backend_fn)dlsym(g_dxvk_dl, "hp_dxvk_get_backend");
-    if (!get_fn || !(g_dxvk = get_fn())) {
-        w64_log("[dxvk-loader] FATAL: hp_dxvk_get_backend missing");
+    if (!g_dxvk) {
+        w64_log("[dxvk-loader] FATAL: no DXVK backend available (requested '%s')",
+                ver ? ver : "(null)");
         return -1;
     }
     hp_host_api_t host;
@@ -152,8 +191,9 @@ int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
     host.vk_gipa = vk_gipa;
     g_dxvk->bind_host(&host);
     if (g_dxvk->code_anchor) dl_iterate_phdr(phdr_dxvk_cb, g_dxvk->code_anchor);
-    w64_log("[dxvk-loader] loaded DXVK backend: %s (code=%#llx..%#llx)",
-            g_dxvk->name ? g_dxvk->name : "?",
+    w64_log("[dxvk-loader] loaded DXVK backend: %s from %s (requested '%s', code=%#llx..%#llx)",
+            g_dxvk->name ? g_dxvk->name : "?", loaded_file ? loaded_file : "?",
+            ver ? ver : "(null)",
             (unsigned long long)g_dxvk_code_lo, (unsigned long long)g_dxvk_code_hi);
     return 0;
 }

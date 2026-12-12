@@ -752,7 +752,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
     re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
 
-    /* Dynamically load selected DXVK backend (1.9.2 or 2.6.9-gplall) with automatic fallback. */
+    /* Dynamically load selected DXVK backend (1.9.2, 2.6.9-gplall or 1.10.3-async) with automatic fallback. */
     const char *dxvk_req = getenv("RE2_DXVK_BACKEND");
     if (hp_dxvk_load_backend(dxvk_req, w64_userdir, re2GetVulkanInstanceProcAddr()) != 0) {
         w64_log("[android] FATAL: failed to load any DXVK backend");
@@ -765,21 +765,33 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         else
             w64_log("[android] cache save thread create failed; exit/background saves still active");
     }
-    int is_dxvk_269 = (strstr(hp_dxvk_backend_name(), "2.6") != NULL);
-    if (is_dxvk_269) {
-        char c269[1200];
-        snprintf(c269, sizeof c269, "%s/dxvk269_cache", w64_userdir);
-        mkdirs(c269);
-        setenv("DXVK_STATE_CACHE_PATH", c269, 1);
+    /* Backend identity comes from the LOADED backend's name (after any
+     * loader fallback), never from the request: cache dir and dxvk.conf
+     * keys must match the code that is actually running. */
+    enum { DXVK_BACKEND_192 = 0, DXVK_BACKEND_269 = 1, DXVK_BACKEND_1103 = 2 };
+    const char *dxvk_loaded_name = hp_dxvk_backend_name();
+    int dxvk_backend = DXVK_BACKEND_192;
+    if (strstr(dxvk_loaded_name, "2.6") != NULL)
+        dxvk_backend = DXVK_BACKEND_269;
+    else if (strstr(dxvk_loaded_name, "1.10") != NULL)
+        dxvk_backend = DXVK_BACKEND_1103;
+    int is_dxvk_269 = (dxvk_backend == DXVK_BACKEND_269);
+    int is_dxvk_1103 = (dxvk_backend == DXVK_BACKEND_1103);
+    if (is_dxvk_269 || is_dxvk_1103) {
+        char cdir[1200];
+        snprintf(cdir, sizeof cdir, "%s/%s", w64_userdir,
+                 is_dxvk_269 ? "dxvk269_cache" : "dxvk1103_cache");
+        mkdirs(cdir);
+        setenv("DXVK_STATE_CACHE_PATH", cdir, 1);
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
     int async_on = (strcmp(async_mode, "off") != 0);
     int gpl_on = (strcmp(async_mode, "async") != 0);
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
-    setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_on) ? "1" : "0", 1);
+    setenv("DXVK_GPLASYNCCACHE", (is_dxvk_269 && async_on && gpl_on) ? "1" : "0", 1);
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
-    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 2;
+    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 4;
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
 
@@ -807,6 +819,17 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     (async_on && gpl_on) ? "True" : "False",
                     compiler_threads,
                     frame_q);
+            } else if (is_dxvk_1103) {
+                /* 1.10.3+async (dxvk-async fork): only keys that branch
+                 * supports. No GPL keys (no enableGraphicsPipelineLibrary /
+                 * gplAsyncCache); dxgi.maxFrameLatency is already in the
+                 * common block above. "off" async mode disables async;
+                 * "gpl_async"/"async" both mean async on here. */
+                fprintf(cf,
+                    "dxvk.enableAsync = %s\n"
+                    "dxvk.numCompilerThreads = %d\n",
+                    async_on ? "True" : "False",
+                    compiler_threads);
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -860,7 +883,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | FrameQ: %d | TbdrSafe: %s | CPU: %s | Shaders: %s | Interlaced: %s | Telemetry: %s | GpuProf: %s | HUD: %s | Turbo: %s | JIT: re2jit-v4",
             g_sw, g_sh, preset, fps_cap, frame_q, tbdr_safe ? "on" : "off",
             getenv("W64_NCPU") && *getenv("W64_NCPU") ? getenv("W64_NCPU") : "auto",
-            getenv("HP_DXVK_ASYNC_THREADS") && *getenv("HP_DXVK_ASYNC_THREADS") ? getenv("HP_DXVK_ASYNC_THREADS") : "2",
+            getenv("HP_DXVK_ASYNC_THREADS") && *getenv("HP_DXVK_ASYNC_THREADS") ? getenv("HP_DXVK_ASYNC_THREADS") : "4",
             (getenv("HP_RE2_INTERLACED") && *getenv("HP_RE2_INTERLACED")) ? (atoi(getenv("HP_RE2_INTERLACED")) ? "on" : "off") : "auto",
             (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) ? "on" : "off",
             (getenv("HP_GPU_PROF") && atoi(getenv("HP_GPU_PROF")) != 0) ? "on" : "off",

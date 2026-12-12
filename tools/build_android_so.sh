@@ -16,15 +16,21 @@ $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA"
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON > "$BD.cmake.log" 2>&1 || { tail -40 "$BD.cmake.log"; exit 1; }
 if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
-"$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_269
+"$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_269 hp_dxvk_1103
 J="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$J"
 S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 "$S" --strip-unneeded -o "$J/libmain.so" "$BD/libmain.so"
 "$S" --strip-unneeded -o "$J/libSDL3.so" "$(find "$BD" -name libSDL3.so | head -1)"
-for b in libhp_dxvk_192.so libhp_dxvk_269.so; do
+# Backend copies are FATAL if missing: the loader falls back silently, so a
+# missing .so must fail here instead of shipping an APK without the backend.
+for b in libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so; do
   BSRC=$(find "$BD" -name "$b" | head -n1)
-  [ -n "$BSRC" ] && "$S" --strip-unneeded -o "$J/$b" "$BSRC"
+  if [ -z "$BSRC" ]; then
+    echo "ERROR: backend $b was not built (not found under $BD)" >&2
+    exit 1
+  fi
+  "$S" --strip-unneeded -o "$J/$b" "$BSRC"
 done
 if [ -d "$BD/adrenotools" ]; then
   "$NINJA" -C "$BD" -j"${JOBS:-14}" main_hook file_redirect_hook gsl_alloc_hook hook_impl
@@ -35,5 +41,13 @@ if [ -d "$BD/adrenotools" ]; then
 fi
 if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
   cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
+fi
+# FristOneRR wrapper: optional (fetch may legitimately fail), copied
+# unstripped like Turnip; absence is handled by the native fallback.
+if [ -f "$ROOT/third_party/wrapper/libvulkan_wrapper.so" ]; then
+  cp "$ROOT/third_party/wrapper/libvulkan_wrapper.so" "$J/libvulkan_wrapper.so"
+  echo "bundled libvulkan_wrapper.so (FristOneRR v3.1.0)"
+else
+  echo "note: no libvulkan_wrapper.so bundled (wrapper fetch skipped/failed)"
 fi
 ls -lh "$J"

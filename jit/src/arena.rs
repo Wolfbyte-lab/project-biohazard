@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 const CACHE_SLOTS: usize = 1 << 19; // 524,288 slots (~8 MiB, holds full 314k-function RE2 AOT bundle)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
-const L1_SLOTS: usize = 1024; // 16 KiB per-thread direct-mapped L1d cache
+const L1_SLOTS: usize = 4096; // 64 KiB per-thread direct-mapped L1d cache
 const L1_MASK: usize = L1_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
@@ -36,6 +36,11 @@ pub struct CodeTable {
     slots: Box<[Slot]>,
     gen: AtomicU64,
     fallback: Mutex<HashMap<u64, usize>>,
+    /// Cumulative lookup telemetry (Relaxed: exact per-thread ordering is
+    /// irrelevant, only the totals matter). Reported in the `[sys]` line.
+    l1_hits: AtomicU64,
+    l1_miss: AtomicU64,
+    slow_probes: AtomicU64,
 }
 
 impl CodeTable {
@@ -51,6 +56,9 @@ impl CodeTable {
             slots: v.into_boxed_slice(),
             gen: AtomicU64::new(1),
             fallback: Mutex::new(HashMap::new()),
+            l1_hits: AtomicU64::new(0),
+            l1_miss: AtomicU64::new(0),
+            slow_probes: AtomicU64::new(0),
         }
     }
 
@@ -88,8 +96,10 @@ impl CodeTable {
             }
             None
         }) {
+            self.l1_hits.fetch_add(1, Ordering::Relaxed);
             return Some(hit);
         }
+        self.l1_miss.fetch_add(1, Ordering::Relaxed);
 
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
@@ -112,6 +122,7 @@ impl CodeTable {
     #[cold]
     #[inline(never)]
     fn get_slow_raw(&self, target: u64, h: usize) -> Option<usize> {
+        self.slow_probes.fetch_add(1, Ordering::Relaxed);
         for probe in 1..8 {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let k = slot.target.load(Ordering::Relaxed);
@@ -149,6 +160,18 @@ impl CodeTable {
             }
         }
         self.fallback.lock().unwrap().insert(target, raw);
+    }
+
+    /// Cumulative lookup counters: (L1 hits, L1 misses, slow-path probes).
+    /// L1 hit rate = hits / (hits + misses). A low rate with a hot working
+    /// set means the 4096-slot L1 is thrashing and the main-table probe
+    /// (random access into an 8 MiB table) is on the hot path.
+    pub fn lookup_stats(&self) -> (u64, u64, u64) {
+        (
+            self.l1_hits.load(Ordering::Relaxed),
+            self.l1_miss.load(Ordering::Relaxed),
+            self.slow_probes.load(Ordering::Relaxed),
+        )
     }
 
     pub fn clear(&self) {

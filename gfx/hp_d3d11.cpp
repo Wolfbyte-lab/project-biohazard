@@ -624,7 +624,18 @@ extern "C" int32_t hp_native_desc_call(int kind, void* self, uint64_t fn, void* 
 
 extern "C" int32_t hp_d3d11_create_device(void* adapter, uint32_t driver, uint32_t flags, const void* levels,
                                           uint32_t nlevels, uint32_t sdk, void** device, void* level, void** context) {
+#if defined(HP_DXVK_VER_1103)
+    // 1.10.3-async keeps its state/pipeline caches in their own subdir so
+    // they never mix with the 1.9.2/2.6.9 caches in the user dir root.
+    if (!getenv("DXVK_STATE_CACHE_PATH") && w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk1103_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#else
     if (!getenv("DXVK_STATE_CACHE_PATH") && w64_userdir[0]) setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 0);
+#endif
 #ifndef __ANDROID__
     // host test: present into an X window (Xvfb), sized like the runtime's screen
     if (!hp_wsi_window_handle()) {
@@ -855,7 +866,9 @@ static void hp_plugin_save_pipeline_cache(void) {
     if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
 }
 static const hp_dxvk_backend_t g_hp_backend = {
-#ifdef HP_DXVK_VER_269
+#if defined(HP_DXVK_VER_1103)
+    "1.10.3-async",
+#elif defined(HP_DXVK_VER_269)
     "2.6.9-gplall",
 #else
     "1.9.2",

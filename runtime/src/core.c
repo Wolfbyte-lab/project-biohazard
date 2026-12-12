@@ -887,6 +887,11 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
     w64_jit_stats(&jit_comp, &jit_cached);
 #endif
+    uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
+#ifdef W64_LAZY_JIT
+    extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
+    w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
+#endif
     if (jit_out) *jit_out = jit_comp;
     if (com_out) *com_out = com_n;
     long c0 = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
@@ -900,10 +905,11 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
                                 c0 > 0 ? c0 / 1000 : -1, c2 > 0 ? c2 / 1000 : -1, c7 > 0 ? c7 / 1000 : -1);
     if (tz > 0)
         snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
-    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu%s",
+    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,
-            (unsigned long long)com_n, extra);
+            (unsigned long long)com_n, (unsigned long long)l1_hits,
+            (unsigned long long)l1_miss, (unsigned long long)l1_slow, extra);
 }
 
 static void *profiler(void *arg)

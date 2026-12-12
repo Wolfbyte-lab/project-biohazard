@@ -1,6 +1,10 @@
 #!/bin/sh
 # Fetch the pinned third-party sources used by the build into third_party/ (never committed):
 #   - dxvk-native (zlib, Direct3D 11 -> Vulkan) at tag native-1.9.2b
+#   - DXVK 1.10.3 (zlib, doitsujin/dxvk tag v1.10.3) for the 1.10.3-async
+#     backend; its native layer is grafted from dxvk-native by
+#     gfx/dxvk/prepare_1103.py
+#   - FristOneRR Vulkan wrapper v3.1.0 (MIT, optional; see below)
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
@@ -37,6 +41,19 @@ if [ ! -d dxvk-gplall/.git ]; then
   git clone -q https://github.com/Digger1955/dxvk-gplall.git dxvk-gplall
   git -C dxvk-gplall checkout -q "$DXVK_GPLALL_SHA"
   echo "dxvk-gplall $DXVK_GPLALL_SHA (was branch GPLALL-master-2.6.9)"
+fi
+
+# DXVK 1.10.3 upstream (doitsujin/dxvk): pin the exact commit the v1.10.3
+# tag points at (tag object 57740c6ac9c62f3f26c4b5237d7edf3c40797941).
+# Full clone (not --depth 1) so the pinned commit can be checked out.
+# v1.10.3 has NO git submodules (no .gitmodules at that commit;
+# include/vulkan and include/spirv are plain files in the tree), so there
+# is nothing to populate and no raw-access-chains header gate for it.
+DXVK_1103_SHA=e4fd5e9e8d335e8a2c0814829207cbd421f7e40e
+if [ ! -d dxvk-1103/.git ]; then
+  git clone -q https://github.com/doitsujin/dxvk.git dxvk-1103
+  git -C dxvk-1103 checkout -q "$DXVK_1103_SHA"
+  echo "dxvk 1.10.3 $DXVK_1103_SHA (tag v1.10.3)"
 fi
 
 # DXVK header submodules (run 6 failed at 4/7 without them): the DXVK clones
@@ -90,6 +107,37 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
     python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith(".so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" turnip/libvulkan_turnip.so
   else
     echo "warning: could not fetch Turnip ZIP; building without bundled Turnip"
+  fi
+  rm -f "$TMPZIP"
+fi
+
+# FristOneRR Vulkan wrapper v3.1.0 (optional, preference-gated at runtime
+# and off by default): libvulkan_wrapper.so is packaged so it can be tested,
+# but a failed download or hash mismatch must NOT fail the build -- the
+# native side falls back to the current driver path when it is absent.
+# Hashes are the ones published with the v3.1.0 release. A downloaded file
+# whose hash diverges is deleted, never packaged unverified.
+WRAPPER_ZIP_SHA256=006fc3d4a48f765b1442e7542f47c58a8ccbb2f63761bed1f943d260a0d6f063
+WRAPPER_SO_SHA256=d4aaa03f0f354c3dcbcbc52cd2dfa6899770ba839f3129267eb9894dd1885298
+wrapper_so_ok() {
+  [ -f wrapper/libvulkan_wrapper.so ] && \
+    [ "$(sha256sum wrapper/libvulkan_wrapper.so | cut -d' ' -f1)" = "$WRAPPER_SO_SHA256" ]
+}
+if wrapper_so_ok; then
+  echo "FristOneRR wrapper v3.1.0 already present (sha256 ok)"
+else
+  rm -f wrapper/libvulkan_wrapper.so
+  echo "fetch FristOneRR wrapper v3.1.0"
+  mkdir -p wrapper
+  TMPZIP=$(mktemp /tmp/wrapper.XXXXXX.zip)
+  if curl -fsSL -o "$TMPZIP" "https://github.com/FristOneRR-Admin/FristOneRR-Wrapperv1/releases/download/v3.1.0/FristOneRR-Wrapper.zip" \
+     && [ "$(sha256sum "$TMPZIP" | cut -d' ' -f1)" = "$WRAPPER_ZIP_SHA256" ] \
+     && python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith("libvulkan_wrapper.so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" wrapper/libvulkan_wrapper.so \
+     && wrapper_so_ok; then
+    echo "FristOneRR wrapper v3.1.0 ready (zip + .so sha256 ok)"
+  else
+    echo "warning: could not fetch/verify FristOneRR wrapper v3.1.0; building without wrapper"
+    rm -f wrapper/libvulkan_wrapper.so
   fi
   rm -f "$TMPZIP"
 fi
