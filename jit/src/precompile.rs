@@ -536,10 +536,10 @@ pub fn maybe_spawn(
     });
     for idx in 0..threads {
         let pe = Arc::clone(&pe);
-        let run = Arc::clone(&run);
+        let run_thread = Arc::clone(&run);
         let spawned = std::thread::Builder::new()
             .name(format!("jit-pre-{idx}"))
-            .spawn(move || worker(eng, pe, run, idx, gen));
+            .spawn(move || worker(eng, pe, run_thread, idx, gen));
         if let Err(e) = spawned {
             eprintln!("[jit-pre] spawn failed thread={idx} err={e}");
             run.workers_left.fetch_sub(1, Ordering::Relaxed);

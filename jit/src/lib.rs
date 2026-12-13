@@ -770,7 +770,7 @@ mod tests {
                     let handles: Vec<_> = vas
                         .iter()
                         .map(|&va| {
-                            scope.spawn(|| {
+                            scope.spawn(move || {
                                 let one =
                                     compile_one(&pe, va, None).ok().expect("parallel compile");
                                 let unpatched = one.staged.unpatched.expect("unpatched kept");
