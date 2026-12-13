@@ -767,12 +767,13 @@ mod tests {
         for _round in 0..8 {
             let parallel: Vec<(Vec<u8>, Vec<u8>, Vec<(u32, u16)>)> =
                 std::thread::scope(|scope| {
+                    let pe_ref = &pe;
                     let handles: Vec<_> = vas
                         .iter()
                         .map(|&va| {
                             scope.spawn(move || {
                                 let one =
-                                    compile_one(&pe, va, None).ok().expect("parallel compile");
+                                    compile_one(pe_ref, va, None).ok().expect("parallel compile");
                                 let unpatched = one.staged.unpatched.expect("unpatched kept");
                                 (one.staged.patched, unpatched.bytes, unpatched.relocs)
                             })
