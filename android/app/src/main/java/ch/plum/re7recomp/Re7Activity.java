@@ -178,6 +178,7 @@ public class Re7Activity extends SDLActivity {
          * only the never-touched default changed from on to off. */
         boolean perfLog = (in != null && in.hasExtra("perf_log")) ? in.getBooleanExtra("perf_log", false) : prefs.getBoolean(Launcher.PREF_PERF_LOG, false);
         boolean jitCompat = (in != null && in.hasExtra("jit_compat")) ? in.getBooleanExtra("jit_compat", false) : prefs.getBoolean(Launcher.PREF_JIT_COMPAT, false);
+        boolean jitPrecompile = (in != null && in.hasExtra("jit_precompile")) ? in.getBooleanExtra("jit_precompile", true) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE, true);
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
         String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "4");
@@ -200,6 +201,8 @@ public class Re7Activity extends SDLActivity {
         // 0.4.4 JIT kill-switches: compat mode restores pre-0.4.4 behavior
         nativeSetenv("W64_JIT_FULL_RELOAD", jitCompat ? "1" : "0");
         nativeSetenv("W64_JIT_STAGING", jitCompat ? "0" : "1");
+        // 0.4.6 background precompile: default on, forced off in JIT Compat.
+        nativeSetenv("W64_JIT_PRECOMPILE", (jitPrecompile && !jitCompat) ? "1" : "0");
         nativeSetenv("HP_RES_IDX_FIX", resIdxFix ? "1" : "0");
         nativeSetenv("HP_STUTTER", perfLog ? "1" : "0");
         nativeSetenv("HP_GPU_PROF", gpuProf ? "1" : "0");

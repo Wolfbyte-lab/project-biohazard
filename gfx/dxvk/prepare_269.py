@@ -19,13 +19,24 @@ dst.mkdir(parents=True)
 for sub in ("include", "src"):
     shutil.copytree(src / sub, dst / sub, symlinks=True)
 
-def replace(rel, old, new, optional=False):
+def replace(rel, old, new, optional=False, expected_count=None):
     p = dst / rel
     t = p.read_text()
     if old not in t:
         if optional:
             return
         sys.exit(f"prepare_269.py: pattern not found in {rel}:\n{old[:200]}")
+    # 0.4.6 build-time guard: replace() only rewrites the FIRST occurrence.
+    # For call-sites that must all be wired (pipeline cache), warn loudly
+    # if the upstream fork gained/lost a site, instead of silently leaving
+    # one uncached. Warn only -- wiring a new site needs context reading,
+    # and a hard assert could break the build on a legitimate count change.
+    if expected_count is not None:
+        found = t.count(old)
+        if found != expected_count:
+            print(f"[dxvk-269] WARNING: {rel}: expected {expected_count} occurrence(s) "
+                  f"of pipeline-cache call-site pattern, found {found}; only the "
+                  f"first is wired to hpPipelineCache() -- check for unwired sites")
     p.write_text(t.replace(old, new, 1))
 
 # 1. Generate version.h & buildenv.h
@@ -552,16 +563,19 @@ replace(
     "src/dxvk/dxvk_graphics.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    expected_count=1,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    expected_count=1,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateComputePipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateComputePipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    expected_count=1,
 )
 replace(
     "src/dxvk/dxvk_compute.cpp",
@@ -569,7 +583,26 @@ replace(
           VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);""",
     """    VkResult vr = vk->vkCreateComputePipelines(vk->device(),
           m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);""",
+    expected_count=1,
 )
+
+# 0.4.6: final sweep -- any vkCreate*Pipelines call still passing
+# VK_NULL_HANDLE as the pipeline cache after wiring is an unwired site
+# (e.g. a new GPL path in a future fork). Warn with file/line; runtime
+# behavior is unchanged.
+import re as _re
+_unwired = []
+for _cpp in sorted((dst / "src" / "dxvk").rglob("*.cpp")):
+    for _ln, _line in enumerate(_cpp.read_text(errors="ignore").splitlines(), 1):
+        if _re.search(r"vkCreate(Graphics|Compute)Pipelines\b", _line) and "VK_NULL_HANDLE" in _line:
+            _unwired.append(f"{_cpp.relative_to(dst)}:{_ln}: {_line.strip()}")
+if _unwired:
+    print("[dxvk-269] WARNING: unwired vkCreate*Pipelines call-site(s) with "
+          "VK_NULL_HANDLE pipeline cache (not using hpPipelineCache):")
+    for _u in _unwired:
+        print(f"[dxvk-269] WARNING:   {_u}")
+else:
+    print("[dxvk-269] pipeline-cache call-site check: all vkCreate*Pipelines wired")
 
 # Record SHA256 of prepare_269.py for incremental builds
 sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()

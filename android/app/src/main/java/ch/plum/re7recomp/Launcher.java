@@ -47,6 +47,7 @@ public class Launcher extends Activity {
     static final String PREF_ADRENO_TURBO = "adreno_turbo";
     static final String PREF_PERF_LOG = "perf_log"; // opt-in, default off (0.4.4); a stored value is always respected
     static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack); default off
+    static final String PREF_JIT_PRECOMPILE = "jit_precompile"; // default ON (0.4.6): background precompile of stale-cache manifest; forced off in JIT Compat
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 2 | 4
@@ -67,7 +68,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, jitPrecompileBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
     private android.os.ParcelFileDescriptor packFd;
@@ -260,6 +261,8 @@ public class Launcher extends Activity {
         perfLogBtn.setText(getString(R.string.setting_perf_log, getString(perf ? R.string.opt_on : R.string.opt_off)));
         boolean jitCompat = p.getBoolean(PREF_JIT_COMPAT, false);
         jitCompatBtn.setText(getString(R.string.setting_jit_compat, getString(jitCompat ? R.string.opt_on : R.string.opt_off)));
+        boolean jitPrecompile = p.getBoolean(PREF_JIT_PRECOMPILE, true);
+        if (jitPrecompileBtn != null) jitPrecompileBtn.setText(getString(R.string.setting_jit_precompile, getString(jitPrecompile ? R.string.opt_on : R.string.opt_off)));
         boolean resIdxFix = p.getBoolean(PREF_RES_IDX_FIX, true);
         if (resIdxFixBtn != null) resIdxFixBtn.setText(getString(R.string.setting_res_idx_fix, getString(resIdxFix ? R.string.opt_on : R.string.opt_off)));
 
@@ -416,6 +419,7 @@ public class Launcher extends Activity {
           .append(" turbo=").append(p.getBoolean(PREF_ADRENO_TURBO, false))
           .append(" perf=").append(p.getBoolean(PREF_PERF_LOG, false))
           .append(" jitCompat=").append(p.getBoolean(PREF_JIT_COMPAT, false))
+          .append(" jitPrecompile=").append(p.getBoolean(PREF_JIT_PRECOMPILE, true))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "4")).append('\n');
@@ -771,9 +775,16 @@ public class Launcher extends Activity {
             p.edit().putString(PREF_ASPECT, next).apply();
             updateSettingButtons();
         });
+        jitPrecompileBtn = new Button(this);
+        jitPrecompileBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_JIT_PRECOMPILE, !p.getBoolean(PREF_JIT_PRECOMPILE, true)).apply();
+            updateSettingButtons();
+        });
         settingsRow4.addView(cpuBtn, wp);
         settingsRow4.addView(shaderBtn, wp);
         settingsRow4.addView(aspectBtn, wp);
+        settingsRow4.addView(jitPrecompileBtn, wp);
         col.addView(settingsRow4);
 
         LinearLayout settingsRow5 = new LinearLayout(this);
@@ -1039,6 +1050,7 @@ public class Launcher extends Activity {
         i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
         i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, false));
         i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
+        i.putExtra("jit_precompile", p.getBoolean(PREF_JIT_PRECOMPILE, true));
         i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
         i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "4"));

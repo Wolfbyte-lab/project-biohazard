@@ -12,6 +12,7 @@ use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, Instant};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -485,6 +486,345 @@ impl WriterState {
     }
 }
 
+
+// ============================================================================
+// 0.4.6: cross-version / cross-mode cache migration (full-reload code only).
+//
+// Proven direction (see cache-jit-migracao-verificacao-2026-12-12): code
+// compiled with full register reload (cache v4, or v5 `-r0`) is a strict
+// superset of narrow reload (`-r1`) at every call/helper site, and the
+// runtime (helpers, SeCpu layout, relocs) is identical, so it executes
+// correctly under a narrow session. The reverse (r1 -> r0) is NEVER
+// migrated: JIT Compat exists to escape narrow code, and seeding its cache
+// with narrow code would silently defeat the kill-switch.
+//
+// Hard conditions: source filename must match arch/caps/tso/pe_sha16 exactly
+// AND carry the `-h{HELPER_COUNT}a{HELPER_ABI}` suffix (a legacy v4 file
+// without it has no recorded helper-semantics generation and is refused by
+// construction -- it is simply never a candidate). Target must be absent or
+// header-only; no merge ever. Copy via tmp + rewritten v5 header + sync +
+// rename; the source is never touched. Any failure = cold boot, nothing
+// modified. Kill-switch: W64_JIT_CACHE_MIGRATE=0.
+// Accepted cost: migrated functions stay full-reload until the cache is
+// cleared (no per-record mode flag); only newly compiled functions are
+// narrow. Warm boot now, narrow only where it is newly earned.
+// ============================================================================
+
+fn cache_migrate_enabled() -> bool {
+    std::env::var("W64_JIT_CACHE_MIGRATE")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Candidate sources for `target_reload`, in preference order. Each entry is
+/// (filename, expected magic, expected version). r1 is never a source.
+fn migration_candidates(
+    arch: &str,
+    caps: u32,
+    tso: u32,
+    target_reload: u32,
+    pe_sha16: &str,
+) -> Vec<(String, &'static [u8; 8], u32)> {
+    let v4 = (
+        format!(
+            "re2jit-v4-{arch}-c{caps}-t{tso}-h{HELPER_COUNT}a{HELPER_ABI}-{pe_sha16}.bin"
+        ),
+        b"RE2JIT04",
+        4,
+    );
+    if target_reload == 1 {
+        vec![
+            (
+                format!(
+                    "re2jit-v5-{arch}-c{caps}-t{tso}-r0-h{HELPER_COUNT}a{HELPER_ABI}-{pe_sha16}.bin"
+                ),
+                CACHE_MAGIC,
+                CACHE_VERSION,
+            ),
+            v4,
+        ]
+    } else {
+        vec![v4]
+    }
+}
+
+struct ScanResult {
+    records: usize,
+    valid_len: u64,
+    file_len: u64,
+    stop_reason: &'static str,
+}
+
+/// Validate a cache file header (exact magic/version/helpers/pe_size) and
+/// scan record framing + reloc sanity. Returns the valid prefix length:
+/// the first bad/truncated record ends the prefix (same semantics as the
+/// loader). `collect_vas`, when given, also gathers record VAs in file
+/// order (the stale-manifest use). None = header invalid / unreadable.
+fn scan_cache_file(
+    path: &Path,
+    magic: &[u8; 8],
+    version: u32,
+    pe_size: u64,
+    mut collect_vas: Option<&mut Vec<u64>>,
+) -> Option<ScanResult> {
+    let file_len = fs::metadata(path).map(|m| m.len()).ok()?;
+    let file = File::open(path).ok()?;
+    let mut f = BufReader::with_capacity(1024 * 1024, file);
+    let mut hdr = [0u8; 24];
+    f.read_exact(&mut hdr).ok()?;
+    let got_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let got_helpers = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let got_pe_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    if &hdr[0..8] != magic
+        || got_version != version
+        || got_helpers != HELPER_COUNT as u32
+        || got_pe_size != pe_size
+    {
+        return None;
+    }
+    let mut records = 0usize;
+    let mut valid_len = 24u64;
+    let mut stop_reason = "eof";
+    let mut rec_hdr = [0u8; 24];
+    loop {
+        if valid_len >= file_len {
+            break;
+        }
+        if f.read_exact(&mut rec_hdr).is_err() {
+            stop_reason = "truncated_tail";
+            break;
+        }
+        let rmagic = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap());
+        let va = u64::from_le_bytes(rec_hdr[4..12].try_into().unwrap());
+        let code_len = u32::from_le_bytes(rec_hdr[16..20].try_into().unwrap()) as u64;
+        let reloc_count = u32::from_le_bytes(rec_hdr[20..24].try_into().unwrap()) as u64;
+        if rmagic != RECORD_MAGIC
+            || code_len == 0
+            || code_len > 4 * 1024 * 1024
+            || reloc_count > 65536
+        {
+            stop_reason = "bad_record";
+            break;
+        }
+        let rec_len = 24 + reloc_count * 8 + code_len;
+        if valid_len + rec_len > file_len {
+            stop_reason = "truncated_tail";
+            break;
+        }
+        if valid_len + rec_len > CACHE_MAX_BYTES {
+            stop_reason = "over_cache_cap";
+            break;
+        }
+        // Validate relocs (id in range, offset+8 inside the code) -- the
+        // same sanity patch_relocs will enforce at load, checked here so a
+        // poison prefix is refused before copying, not after.
+        let mut rel_buf = vec![0u8; (reloc_count * 8) as usize];
+        if f.read_exact(&mut rel_buf).is_err() {
+            stop_reason = "truncated_tail";
+            break;
+        }
+        let mut relocs_ok = true;
+        for i in 0..reloc_count as usize {
+            let off = u32::from_le_bytes(rel_buf[i * 8..i * 8 + 4].try_into().unwrap()) as u64;
+            let id = u16::from_le_bytes(rel_buf[i * 8 + 4..i * 8 + 6].try_into().unwrap());
+            if id as usize >= HELPER_COUNT || off + 8 > code_len {
+                relocs_ok = false;
+                break;
+            }
+        }
+        if !relocs_ok {
+            stop_reason = "bad_reloc";
+            break;
+        }
+        if f.seek(SeekFrom::Current(code_len as i64)).is_err() {
+            stop_reason = "seek_error";
+            break;
+        }
+        valid_len += rec_len;
+        records += 1;
+        if let Some(vas) = collect_vas.as_deref_mut() {
+            vas.push(va);
+        }
+    }
+    Some(ScanResult {
+        records,
+        valid_len,
+        file_len,
+        stop_reason,
+    })
+}
+
+/// Attempt the 0.4.6 migration into `target_path`. Logs exactly one clear
+/// line when a candidate exists (migrated or refused + why); silent when
+/// there is nothing to migrate. Never modifies the source; on any failure
+/// the target is left as it was (absent/header-only) and boot is cold.
+fn maybe_migrate_cache(
+    dir: &Path,
+    arch: &str,
+    caps: u32,
+    tso: u32,
+    target_reload: u32,
+    pe_sha16: &str,
+    pe_size: u64,
+    target_path: &Path,
+    legacy_path: &Path,
+    enabled: bool,
+) {
+    let candidates = migration_candidates(arch, caps, tso, target_reload, pe_sha16);
+    let existing: Vec<&(String, &'static [u8; 8], u32)> = candidates
+        .iter()
+        .filter(|(name, _, _)| dir.join(name).exists())
+        .collect();
+    if existing.is_empty() {
+        // Explicit refusal evidence for the one forbidden direction.
+        if target_reload == 0 {
+            let r1 = dir.join(format!(
+                "re2jit-v5-{arch}-c{caps}-t{tso}-r1-h{HELPER_COUNT}a{HELPER_ABI}-{pe_sha16}.bin"
+            ));
+            if r1.exists() {
+                eprintln!(
+                    "[jit] cache migrate refused {} -> r0 reason=r1_to_r0_never (JIT Compat must not load narrow code)",
+                    r1.display()
+                );
+            }
+        }
+        return;
+    }
+    if !enabled {
+        eprintln!("[jit] cache migrate off reason=env_off (W64_JIT_CACHE_MIGRATE=0)");
+        return;
+    }
+    let target_len = fs::metadata(target_path).map(|m| m.len()).unwrap_or(0);
+    if target_len > 24 {
+        eprintln!(
+            "[jit] cache migrate refused reason=target_exists target={} bytes={target_len} (no merge)",
+            target_path.display()
+        );
+        return;
+    }
+    if legacy_path.exists() {
+        eprintln!(
+            "[jit] cache migrate refused reason=legacy_v5_present legacy={} (legacy rename path wins)",
+            legacy_path.display()
+        );
+        return;
+    }
+    for (name, magic, version) in existing {
+        let src = dir.join(name);
+        let Some(scan) = scan_cache_file(&src, magic, *version, pe_size, None) else {
+            eprintln!(
+                "[jit] cache migrate refused source={} reason=header_invalid (want magic/version/helpers/pe_size match)",
+                src.display()
+            );
+            continue;
+        };
+        if scan.records == 0 {
+            eprintln!(
+                "[jit] cache migrate refused source={} reason=no_valid_records stop={}",
+                src.display(),
+                scan.stop_reason
+            );
+            continue;
+        }
+        let tmp_path = target_path.with_extension("bin.tmp");
+        let copied = (|| -> std::io::Result<()> {
+            let mut src_file = File::open(&src)?;
+            src_file.seek(SeekFrom::Start(24))?;
+            let mut tmp = File::create(&tmp_path)?;
+            write_cache_header(&mut tmp, pe_size)?;
+            std::io::copy(&mut src_file.take(scan.valid_len - 24), &mut tmp)?;
+            tmp.sync_all()?;
+            drop(tmp);
+            fs::rename(&tmp_path, target_path)?;
+            sync_parent_dir(target_path);
+            Ok(())
+        })();
+        match copied {
+            Ok(()) => {
+                eprintln!(
+                    "[jit] cache migrated {} -> {} ({} records, {} bytes, full-reload code, dropped_tail={} stop={}; source kept intact)",
+                    src.display(),
+                    target_path.display(),
+                    scan.records,
+                    scan.valid_len,
+                    scan.file_len - scan.valid_len,
+                    scan.stop_reason
+                );
+                return;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                eprintln!(
+                    "[jit] cache migrate failed source={} err={e}; cold boot, source and target untouched",
+                    src.display()
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Stale-cache demand manifest for background precompilation (0.4.6): the
+/// record order of a previous session's cache file is its first-demand
+/// order -- the best available prediction of this boot's compile sequence.
+/// Scans `re2jit-v{4,5}-*-{pe_sha16}.bin[.bad]` in `dir`, excluding the
+/// current cache file and AOT bundles, validates header/framing/relocs,
+/// keeps VAs inside `[code_lo, code_hi)`, dedups keeping first occurrence,
+/// and returns the candidate with the most usable VAs. Only VAs are taken
+/// from the stale file; code is always recompiled in the current mode, so
+/// even an r1 manifest under JIT Compat yields full-reload code.
+pub fn stale_manifest(
+    dir: &Path,
+    pe_sha16: &str,
+    pe_size: u64,
+    exclude_path: &Path,
+    code_lo: u64,
+    code_hi: u64,
+) -> Option<(PathBuf, Vec<u64>)> {
+    let suffix_bin = format!("-{pe_sha16}.bin");
+    let suffix_bad = format!("-{pe_sha16}.bin.bad");
+    let mut best: Option<(PathBuf, Vec<u64>)> = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !(s.ends_with(&suffix_bin) || s.ends_with(&suffix_bad)) {
+            continue;
+        }
+        if s.contains("-aot-") {
+            continue;
+        }
+        let (magic, version): (&'static [u8; 8], u32) = if s.starts_with("re2jit-v5-") {
+            (CACHE_MAGIC, CACHE_VERSION)
+        } else if s.starts_with("re2jit-v4-") {
+            (b"RE2JIT04", 4)
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        if path == exclude_path {
+            continue;
+        }
+        let mut vas: Vec<u64> = Vec::new();
+        let Some(scan) = scan_cache_file(&path, magic, version, pe_size, Some(&mut vas)) else {
+            eprintln!("[jit-pre] manifest_rejected file={s} reason=header_invalid");
+            continue;
+        };
+        let mut seen: HashSet<u64> = HashSet::with_capacity(vas.len());
+        vas.retain(|&va| va >= code_lo && va < code_hi && seen.insert(va));
+        eprintln!(
+            "[jit-pre] manifest candidate file={s} records={} usable_vas={} stop={}",
+            scan.records,
+            vas.len(),
+            scan.stop_reason
+        );
+        if best.as_ref().map(|(_, v)| vas.len() > v.len()).unwrap_or(true) {
+            best = Some((path, vas));
+        }
+    }
+    best.filter(|(_, vas)| !vas.is_empty())
+}
+
 pub struct DiskCache {
     path: PathBuf,
     writer: Mutex<Option<WriterState>>,
@@ -560,6 +900,20 @@ impl DiskCache {
         ));
         let legacy_path =
             dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-c{caps}-t{tso}-r{reload}-{pe_sha16}.bin"));
+        // 0.4.6: seed an absent/header-only target from full-reload code
+        // (v4 / r0) before the normal load validates it like any cache.
+        maybe_migrate_cache(
+            &dir,
+            arch,
+            caps,
+            tso,
+            reload,
+            pe_sha16,
+            pe_size,
+            &path,
+            &legacy_path,
+            cache_migrate_enabled(),
+        );
         let skip_existing = aot_loaded > 0;
         let res = if !path.exists() && legacy_path.exists() {
             // One-time migration from the pre-helper-count filename. A compatible
@@ -930,4 +1284,187 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+    fn write_manual_cache_hdr(
+        path: &Path,
+        magic: &[u8; 8],
+        version: u32,
+        pe_size: u64,
+        records: &[(u64, u32, CompiledCode)],
+    ) {
+        let mut f = File::create(path).unwrap();
+        let mut hdr = [0u8; 24];
+        hdr[0..8].copy_from_slice(magic);
+        hdr[8..12].copy_from_slice(&version.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(HELPER_COUNT as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&pe_size.to_le_bytes());
+        f.write_all(&hdr).unwrap();
+        for (va, flags, compiled) in records {
+            let mut rh = [0u8; 24];
+            rh[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+            rh[4..12].copy_from_slice(&va.to_le_bytes());
+            rh[12..16].copy_from_slice(&flags.to_le_bytes());
+            rh[16..20].copy_from_slice(&(compiled.bytes.len() as u32).to_le_bytes());
+            rh[20..24].copy_from_slice(&(compiled.relocs.len() as u32).to_le_bytes());
+            f.write_all(&rh).unwrap();
+            for &(off, id) in &compiled.relocs {
+                let mut rb = [0u8; 8];
+                rb[0..4].copy_from_slice(&off.to_le_bytes());
+                rb[4..6].copy_from_slice(&id.to_le_bytes());
+                f.write_all(&rb).unwrap();
+            }
+            f.write_all(&compiled.bytes).unwrap();
+        }
+    }
+
+    fn migrate_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("re2_migrate_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migration_candidates_never_include_r1_or_legacy_v4() {
+        let sha = "0123456789abcdef";
+        let r1_target = migration_candidates("aarch64", 7, 0, 1, sha);
+        assert_eq!(r1_target.len(), 2);
+        assert!(r1_target[0].0.contains("-r0-h22a1-"));
+        assert!(r1_target[1].0.starts_with("re2jit-v4-"));
+        assert!(r1_target[1].0.contains("-h22a1-"));
+        let r0_target = migration_candidates("aarch64", 7, 0, 0, sha);
+        assert_eq!(r0_target.len(), 1);
+        assert!(r0_target[0].0.starts_with("re2jit-v4-"));
+        for (name, _, _) in r1_target.iter().chain(r0_target.iter()) {
+            assert!(!name.contains("-r1-"), "r1 must never be a source: {name}");
+            assert!(name.contains("-c7-t0-") && name.ends_with(&format!("-{sha}.bin")));
+        }
+    }
+
+    #[test]
+    fn v4_and_r0_migrate_to_r1_source_intact_truncated_prefix_only() {
+        let sha = "0123456789abcdef";
+        let pe_size = 0x1234_5000u64;
+        let good = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![] };
+        for (tag, src_name, magic, version) in [
+            (
+                "v4",
+                format!("re2jit-v4-{}-c{}-t{}-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin", test_arch(), host_arm64_caps(), arm_tso_mode()),
+                b"RE2JIT04" as &[u8; 8],
+                4u32,
+            ),
+            (
+                "r0",
+                format!("re2jit-v5-{}-c{}-t{}-r0-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin", test_arch(), host_arm64_caps(), arm_tso_mode()),
+                CACHE_MAGIC,
+                CACHE_VERSION,
+            ),
+        ] {
+            let dir = migrate_test_dir(tag);
+            let src = dir.join(&src_name);
+            write_manual_cache_hdr(&src, magic, version, pe_size, &[(0x14000_1000, 0, good()), (0x14000_2000, 0, good())]);
+            // Truncated tail: only the valid prefix may migrate.
+            {
+                let mut f = OpenOptions::new().append(true).open(&src).unwrap();
+                f.write_all(&[0xAA; 10]).unwrap();
+            }
+            let src_before = fs::read(&src).unwrap();
+            let target = dir.join(format!(
+                "re2jit-v5-{}-c{}-t{}-r1-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin",
+                test_arch(), host_arm64_caps(), arm_tso_mode()
+            ));
+            let legacy = dir.join("legacy-absent.bin");
+            maybe_migrate_cache(&dir, test_arch(), host_arm64_caps(), arm_tso_mode(), 1, sha, pe_size, &target, &legacy, true);
+            assert_eq!(fs::read(&src).unwrap(), src_before, "source must stay byte-identical");
+            let migrated = fs::read(&target).unwrap();
+            assert_eq!(&migrated[0..8], CACHE_MAGIC);
+            assert_eq!(u32::from_le_bytes(migrated[8..12].try_into().unwrap()), CACHE_VERSION);
+            assert_eq!(migrated.len(), src_before.len() - 10, "truncated tail dropped");
+            assert_eq!(&migrated[24..], &src_before[24..src_before.len() - 10]);
+            // And it loads through the normal path.
+            let arena = WxArena::new();
+            let table = CodeTable::new();
+            let res = load_cache_file(&target, pe_size, &arena, &table, false);
+            assert!(res.header_ok && res.loaded == 2 && res.stop_reason == "eof");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn migration_refuses_existing_target_kill_switch_and_r1_to_r0() {
+        let sha = "0123456789abcdef";
+        let pe_size = 0x1234_5000u64;
+        let good = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![] };
+        let dir = migrate_test_dir("refuse");
+        let v4 = dir.join(format!(
+            "re2jit-v4-{}-c{}-t{}-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin",
+            test_arch(), host_arm64_caps(), arm_tso_mode()
+        ));
+        write_manual_cache_hdr(&v4, b"RE2JIT04", 4, pe_size, &[(0x14000_1000, 0, good())]);
+        let target = dir.join(format!(
+            "re2jit-v5-{}-c{}-t{}-r1-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin",
+            test_arch(), host_arm64_caps(), arm_tso_mode()
+        ));
+        let legacy = dir.join("legacy-absent.bin");
+        // Kill-switch off: nothing created.
+        maybe_migrate_cache(&dir, test_arch(), host_arm64_caps(), arm_tso_mode(), 1, sha, pe_size, &target, &legacy, false);
+        assert!(!target.exists());
+        // Existing target with records: untouched (no merge).
+        write_manual_cache(&target, pe_size, &[(0x14000_9000, 0, good())]);
+        let before = fs::read(&target).unwrap();
+        maybe_migrate_cache(&dir, test_arch(), host_arm64_caps(), arm_tso_mode(), 1, sha, pe_size, &target, &legacy, true);
+        assert_eq!(fs::read(&target).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+
+        // r1 -> r0 never: only an r1 file exists, r0 target stays absent.
+        let dir = migrate_test_dir("r1r0");
+        let r1 = dir.join(format!(
+            "re2jit-v5-{}-c{}-t{}-r1-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin",
+            test_arch(), host_arm64_caps(), arm_tso_mode()
+        ));
+        write_manual_cache(&r1, pe_size, &[(0x14000_1000, 0, good())]);
+        let r0_target = dir.join(format!(
+            "re2jit-v5-{}-c{}-t{}-r0-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin",
+            test_arch(), host_arm64_caps(), arm_tso_mode()
+        ));
+        maybe_migrate_cache(&dir, test_arch(), host_arm64_caps(), arm_tso_mode(), 0, sha, pe_size, &r0_target, &legacy, true);
+        assert!(!r0_target.exists());
+        // v4 without -h..a.. suffix is never a candidate either.
+        let legacy_v4 = dir.join(format!(
+            "re2jit-v4-{}-c{}-t{}-{sha}.bin",
+            test_arch(), host_arm64_caps(), arm_tso_mode()
+        ));
+        write_manual_cache_hdr(&legacy_v4, b"RE2JIT04", 4, pe_size, &[(0x14000_1000, 0, good())]);
+        maybe_migrate_cache(&dir, test_arch(), host_arm64_caps(), arm_tso_mode(), 0, sha, pe_size, &r0_target, &legacy, true);
+        assert!(!r0_target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_manifest_order_dedup_range_and_exclusions() {
+        let sha = "0123456789abcdef";
+        let pe_size = 0x1234_5000u64;
+        let good = || CompiledCode { bytes: vec![0xC3, 0x90, 0x90, 0x90], relocs: vec![] };
+        let dir = migrate_test_dir("manifest");
+        let stale = dir.join(format!("re2jit-v5-aarch64-c7-t0-r0-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin"));
+        write_manual_cache(
+            &stale,
+            pe_size,
+            &[
+                (0x14000_2000, 0, good()),
+                (0x14000_1000, 0, good()),
+                (0x14000_2000, 0, good()), // dup: first occurrence wins
+                (0x15000_0000, 0, good()), // out of code range
+            ],
+        );
+        // AOT bundle and wrong-sha file must be ignored even if larger.
+        let aot = dir.join(format!("re2jit-v5-aarch64-aot-c0-t0-r1-{sha}.bin"));
+        write_manual_cache(&aot, pe_size, &[]);
+        let current = dir.join(format!("re2jit-v5-aarch64-c7-t0-r1-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin"));
+        write_manual_cache(&current, pe_size, &[(0x14000_4000, 0, good())]);
+        let (path, vas) = stale_manifest(&dir, sha, pe_size, &current, 0x14000_0000, 0x14100_0000).unwrap();
+        assert_eq!(path, stale);
+        assert_eq!(vas, vec![0x14000_2000, 0x14000_1000]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

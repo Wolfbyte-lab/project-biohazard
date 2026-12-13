@@ -16,6 +16,34 @@ const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 struct ThreadL1 {
     gen: u64,
     entries: [(u64, usize); L1_SLOTS],
+    // 0.4.6: per-thread pending lookup counters, flushed to the global
+    // atomics in batches. At 2.4-3.2M lookups/s across ~90 threads the old
+    // fetch_add-per-lookup hammered one cache line; now the hot path only
+    // touches TLS and one atomic per COUNTER_FLUSH_BATCH events. Totals
+    // therefore lag by <batch per live thread (and a dying thread loses
+    // its pending tail) -- acceptable for telemetry, never used for logic.
+    // Kill-switch: W64_JIT_GLOBAL_COUNTERS=1 restores per-lookup atomics.
+    hits_pending: u64,
+    miss_pending: u64,
+    slow_pending: u64,
+    global_mode: bool,
+    mode_known: bool,
+}
+
+const COUNTER_FLUSH_BATCH: u64 = 8192;
+
+fn global_counters_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let on = std::env::var("W64_JIT_GLOBAL_COUNTERS")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        eprintln!(
+            "[jit] dispatcher counters mode={} (W64_JIT_GLOBAL_COUNTERS=1 restores per-lookup global atomics)",
+            if on { "global" } else { "tls-batch" }
+        );
+        on
+    })
 }
 
 thread_local! {
@@ -23,6 +51,11 @@ thread_local! {
         core::cell::UnsafeCell::new(ThreadL1 {
             gen: 0,
             entries: [(0, 0); L1_SLOTS],
+            hits_pending: 0,
+            miss_pending: 0,
+            slow_pending: 0,
+            global_mode: false,
+            mode_known: false,
         })
     };
 }
@@ -83,23 +116,60 @@ impl CodeTable {
     pub fn get_tagged(&self, target: u64) -> Option<(SeNtFn64, bool)> {
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::l1_idx(target);
-        if let Some(hit) = L1_CACHE.with(|cell| unsafe {
+        // Returns (hit, hits_to_flush, miss_to_flush): pending TLS counters
+        // are drained inside the same TLS access that did the L1 probe.
+        let (hit, flush_hits, flush_miss, global_mode) = L1_CACHE.with(|cell| unsafe {
             let l1 = &mut *cell.get();
+            if !l1.mode_known {
+                l1.global_mode = global_counters_mode();
+                l1.mode_known = true;
+            }
+            let mut found = None;
             if l1.gen == cur_gen {
                 let (k, raw) = *l1.entries.get_unchecked(idx);
                 if k == target && raw != 0 {
-                    return Some(Self::unpack(raw));
+                    found = Some(Self::unpack(raw));
                 }
             } else {
                 l1.entries.fill((0, 0));
                 l1.gen = cur_gen;
             }
-            None
-        }) {
-            self.l1_hits.fetch_add(1, Ordering::Relaxed);
+            if !l1.global_mode {
+                if found.is_some() {
+                    l1.hits_pending += 1;
+                } else {
+                    l1.miss_pending += 1;
+                }
+            }
+            let mut fh = 0u64;
+            let mut fm = 0u64;
+            if l1.hits_pending >= COUNTER_FLUSH_BATCH {
+                fh = l1.hits_pending;
+                l1.hits_pending = 0;
+            }
+            if l1.miss_pending >= COUNTER_FLUSH_BATCH {
+                fm = l1.miss_pending;
+                l1.miss_pending = 0;
+            }
+            (found, fh, fm, l1.global_mode)
+        });
+        if global_mode {
+            if hit.is_some() {
+                self.l1_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.l1_miss.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            if flush_hits > 0 {
+                self.l1_hits.fetch_add(flush_hits, Ordering::Relaxed);
+            }
+            if flush_miss > 0 {
+                self.l1_miss.fetch_add(flush_miss, Ordering::Relaxed);
+            }
+        }
+        if let Some(hit) = hit {
             return Some(hit);
         }
-        self.l1_miss.fetch_add(1, Ordering::Relaxed);
 
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
@@ -122,7 +192,24 @@ impl CodeTable {
     #[cold]
     #[inline(never)]
     fn get_slow_raw(&self, target: u64, h: usize) -> Option<usize> {
-        self.slow_probes.fetch_add(1, Ordering::Relaxed);
+        if global_counters_mode() {
+            self.slow_probes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let flush = L1_CACHE.with(|cell| unsafe {
+                let l1 = &mut *cell.get();
+                l1.slow_pending += 1;
+                if l1.slow_pending >= COUNTER_FLUSH_BATCH {
+                    let n = l1.slow_pending;
+                    l1.slow_pending = 0;
+                    n
+                } else {
+                    0
+                }
+            });
+            if flush > 0 {
+                self.slow_probes.fetch_add(flush, Ordering::Relaxed);
+            }
+        }
         for probe in 1..8 {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let k = slot.target.load(Ordering::Relaxed);
@@ -185,6 +272,27 @@ impl CodeTable {
     /// set means the 4096-slot L1 is thrashing and the main-table probe
     /// (random access into an 8 MiB table) is on the hot path.
     pub fn lookup_stats(&self) -> (u64, u64, u64) {
+        // Flush this thread's pending TLS counters so the dump includes at
+        // least the reporting thread exactly; other threads lag by <batch.
+        if !global_counters_mode() {
+            let (fh, fm, fs) = L1_CACHE.with(|cell| unsafe {
+                let l1 = &mut *cell.get();
+                let out = (l1.hits_pending, l1.miss_pending, l1.slow_pending);
+                l1.hits_pending = 0;
+                l1.miss_pending = 0;
+                l1.slow_pending = 0;
+                out
+            });
+            if fh > 0 {
+                self.l1_hits.fetch_add(fh, Ordering::Relaxed);
+            }
+            if fm > 0 {
+                self.l1_miss.fetch_add(fm, Ordering::Relaxed);
+            }
+            if fs > 0 {
+                self.slow_probes.fetch_add(fs, Ordering::Relaxed);
+            }
+        }
         (
             self.l1_hits.load(Ordering::Relaxed),
             self.l1_miss.load(Ordering::Relaxed),
@@ -461,5 +569,28 @@ fn clear_icache(start: *const u8, len: usize) {
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (start, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_counters_flush_into_lookup_stats() {
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x1000usize) };
+        table.insert_tagged(0x14000_1000, func, false);
+        // First lookup is an L1 miss (fills L1), the rest are hits.
+        for _ in 0..100 {
+            assert!(table.get_tagged(0x14000_1000).is_some());
+        }
+        assert!(table.get_tagged(0x14000_2000).is_none());
+        let (hits, miss, _slow) = table.lookup_stats();
+        // Global counters are shared across tests in this process, so only
+        // lower bounds are meaningful; this thread's pending tail was
+        // flushed by lookup_stats itself.
+        assert!(hits >= 99, "hits={hits}");
+        assert!(miss >= 2, "miss={miss}");
     }
 }

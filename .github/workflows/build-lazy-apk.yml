@@ -32,6 +32,9 @@ jobs:
       - name: Run clean-tree audit (zero copyrighted game bytes)
         run: python3 tools/audit_clean_tree.py
 
+      - name: JIT unit tests (cache migration, parallel compile, publish race)
+        run: cargo test --locked --manifest-path jit/Cargo.toml --lib
+
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost

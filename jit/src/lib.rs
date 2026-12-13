@@ -8,6 +8,7 @@ pub mod decoder;
 pub mod lower;
 pub mod lower_ext;
 pub mod memory;
+pub mod precompile;
 pub mod sha256;
 
 use crate::arena::{CodeTable, WxArena};
@@ -16,7 +17,7 @@ use crate::cpu::*;
 use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 /// Staging batch caps (see `find_or_compile`): bound the extra stall a
@@ -35,7 +36,7 @@ const STAGING_SPEC_BUDGET_MS: u128 = 3;
 /// packs into a single page instead of one page per function), `0` = off
 /// (exact old `emit_live` page-per-function path), any other number =
 /// explicit byte target clamped to [4 KiB, 256 KiB].
-fn staging_target_bytes(page_size: usize) -> usize {
+pub(crate) fn staging_target_bytes(page_size: usize) -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
         let raw = std::env::var("W64_JIT_STAGING").unwrap_or_default();
@@ -61,26 +62,87 @@ fn staging_target_bytes(page_size: usize) -> usize {
 /// publish. `unpatched` is kept only for speculative neighbors so their
 /// disk-cache record is appended after a successful publish, in the exact
 /// same record format as a demanded compile (cache format unchanged).
-struct StagedFn {
-    va: u64,
-    has_eh: bool,
-    patched: Vec<u8>,
-    unpatched: Option<lower::CompiledCode>,
+pub(crate) struct StagedFn {
+    pub(crate) va: u64,
+    pub(crate) has_eh: bool,
+    pub(crate) patched: Vec<u8>,
+    pub(crate) unpatched: Option<lower::CompiledCode>,
 }
 
-struct JitEngine {
-    images: RwLock<Vec<MappedPe>>,
-    nt_table: CodeTable,
-    arena: WxArena,
-    compile_lock: Mutex<()>,
-    cache: RwLock<Option<DiskCache>>,
-    compiled_count: AtomicU64,
-    cache_loaded_count: AtomicU64,
+/// Why a single-function compile did not produce code. Demand logs it;
+/// background precompilation only counts it (no per-function log spam).
+pub(crate) enum CompileFail {
+    Decode(String),
+    Compile(String),
+    Reloc(String),
+    /// Decoded fine but over the speculative instruction cap: skip quietly.
+    TooBig,
+}
+
+pub(crate) struct CompiledOne {
+    pub(crate) staged: StagedFn,
+    pub(crate) insns: usize,
+}
+
+/// Decode + Cranelift + reloc-patch one function. Pure with respect to
+/// engine state: touches no lock, table, arena or cache, so demand and
+/// background threads may run it concurrently (compile_function builds a
+/// fresh Cranelift Context per call; its only globals are immutable
+/// OnceLocks -- ISA, caps, TSO, narrow-reload mode). Publishing is the
+/// caller's job, under compile_lock, via publish_batch_locked.
+pub(crate) fn compile_one(
+    pe: &MappedPe,
+    va: u64,
+    max_insns: Option<usize>,
+) -> Result<CompiledOne, CompileFail> {
+    let decoded = decoder::decode_function(pe, va, 0)
+        .map_err(|e| CompileFail::Decode(format!("{e}")))?;
+    let insns = decoded.instructions.len();
+    if let Some(cap) = max_insns {
+        if insns > cap {
+            return Err(CompileFail::TooBig);
+        }
+    }
+    let compiled = lower::compile_function(&decoded, 0, true)
+        .map_err(|e| CompileFail::Compile(format!("{e}")))?;
+    let mut patched = compiled.bytes.clone();
+    lower::patch_relocs(&mut patched, &compiled.relocs)
+        .map_err(|e| CompileFail::Reloc(format!("{e}")))?;
+    Ok(CompiledOne {
+        staged: StagedFn {
+            va,
+            has_eh: pe.is_eh_entry(va),
+            patched,
+            unpatched: Some(compiled),
+        },
+        insns,
+    })
+}
+
+pub(crate) struct JitEngine {
+    // Arc so a background precompile thread can hold the main image
+    // without holding the RwLock (which would block w64_jit_add_image).
+    pub(crate) images: RwLock<Vec<Arc<MappedPe>>>,
+    pub(crate) nt_table: CodeTable,
+    pub(crate) arena: WxArena,
+    pub(crate) compile_lock: Mutex<()>,
+    pub(crate) cache: RwLock<Option<DiskCache>>,
+    /// Demand + staging compiles only (background precompile counts
+    /// separately, so comparisons with pre-0.4.6 logs stay valid).
+    pub(crate) compiled_count: AtomicU64,
+    pub(crate) cache_loaded_count: AtomicU64,
     staging_batches: AtomicU64,
     staging_funcs: AtomicU64,
     staging_spec_funcs: AtomicU64,
     staging_bytes: AtomicU64,
     staging_pages_saved_est: AtomicU64,
+    /// Demand-side compile_lock wait telemetry (0.4.6): proves whether
+    /// background publishing ever stalls a demanded compile.
+    pub(crate) demand_lock_wait_total_us: AtomicU64,
+    pub(crate) demand_lock_wait_max_us: AtomicU64,
+    pub(crate) demand_lock_wait_over5ms: AtomicU64,
+    /// Bumped on every w64_jit_init; stale precompile workers stop.
+    pub(crate) pre_gen: AtomicU64,
 }
 
 impl JitEngine {
@@ -98,6 +160,10 @@ impl JitEngine {
             staging_spec_funcs: AtomicU64::new(0),
             staging_bytes: AtomicU64::new(0),
             staging_pages_saved_est: AtomicU64::new(0),
+            demand_lock_wait_total_us: AtomicU64::new(0),
+            demand_lock_wait_max_us: AtomicU64::new(0),
+            demand_lock_wait_over5ms: AtomicU64::new(0),
+            pre_gen: AtomicU64::new(0),
         }
     }
 
@@ -114,7 +180,21 @@ impl JitEngine {
             return Some(hit);
         }
 
+        // Demand keeps its pre-0.4.6 behavior: compile under compile_lock.
+        // Background precompilation compiles outside the lock and only
+        // publishes inside it, so the only new wait a demand can see is a
+        // sub-ms batch publish -- measured here as proof.
+        let lock_wait_start = Instant::now();
         let _guard = self.compile_lock.lock().unwrap();
+        let wait_us = lock_wait_start.elapsed().as_micros() as u64;
+        self.demand_lock_wait_total_us
+            .fetch_add(wait_us, Ordering::Relaxed);
+        self.demand_lock_wait_max_us
+            .fetch_max(wait_us, Ordering::Relaxed);
+        if wait_us > 5000 {
+            self.demand_lock_wait_over5ms
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(hit) = self.nt_table.get_tagged(target) {
             return Some(hit);
         }
@@ -123,35 +203,37 @@ impl JitEngine {
         let pe = imgs.iter().find(|p| p.contains_code(target))?;
         let has_eh = pe.is_eh_entry(target);
 
-        let decoded = match decoder::decode_function(pe, target, 0) {
-            Ok(d) => d,
-            Err(e) => {
+        let one = match compile_one(pe, target, None) {
+            Ok(o) => o,
+            Err(CompileFail::Decode(e)) => {
                 eprintln!("[jit] decode_err target=0x{target:x} err={e}");
                 return None;
             }
-        };
-
-        let compiled = match lower::compile_function(&decoded, 0, true) {
-            Ok(c) => c,
-            Err(e) => {
+            Err(CompileFail::Compile(e)) => {
                 eprintln!("[jit] compile_err target=0x{target:x} err={e}");
                 return None;
             }
+            Err(CompileFail::Reloc(e)) => {
+                eprintln!("[jit] reloc_err target=0x{target:x} err={e}");
+                return None;
+            }
+            Err(CompileFail::TooBig) => return None,
         };
+        let insns = one.insns;
+        let mut demanded = one.staged;
 
-        // Persist unpatched template bytes + relocs to on-device cache before patching.
+        // Persist unpatched template bytes + relocs to the on-device cache.
+        // (Pre-0.4.6 this appended before reloc patching; a reloc failure no
+        // longer leaves a poison record the loader would have to skip.)
         if let Ok(cache_guard) = self.cache.read() {
             if let Some(ref dc) = *cache_guard {
-                let flags = if has_eh { FLAG_EH } else { 0 };
-                dc.append(target, flags, &compiled);
+                if let Some(comp) = &demanded.unpatched {
+                    dc.append(target, if has_eh { FLAG_EH } else { 0 }, comp);
+                }
             }
         }
-
-        let mut patched = compiled.bytes;
-        if let Err(e) = lower::patch_relocs(&mut patched, &compiled.relocs) {
-            eprintln!("[jit] reloc_err target=0x{target:x} err={e}");
-            return None;
-        }
+        demanded.unpatched = None; // demanded record already appended above
+        let patched_len = demanded.patched.len();
 
         // Staging batch publish (default) vs page-per-function emit_live.
         // A pure demand staging queue cannot pack anything here: the caller
@@ -168,19 +250,14 @@ impl JitEngine {
         // already compiled (warm area) the batch is just the demanded
         // function in a fresh sealed page: same RSS as emit_live, no worse.
         let target_bytes = staging_target_bytes(self.arena.page_size());
-        if target_bytes == 0 || patched.len() >= target_bytes {
+        if target_bytes == 0 || patched_len >= target_bytes {
             // Kill-switch off, or the function already fills the target on
             // its own (packing gain ~0): exact old path.
-            return self.publish_live(target, has_eh, &patched, decoded.instructions.len());
+            return self.publish_live(target, has_eh, &demanded.patched, insns);
         }
 
         let aligned = |n: usize| (n + 15) & !15;
-        let mut batch: Vec<StagedFn> = vec![StagedFn {
-            va: target,
-            has_eh,
-            patched,
-            unpatched: None, // demanded record already appended above
-        }];
+        let mut batch: Vec<StagedFn> = vec![demanded];
         let mut batch_bytes = aligned(batch[0].patched.len());
         let spec_start = Instant::now();
         let mut spec_insns = 0usize;
@@ -200,30 +277,15 @@ impl JitEngine {
             if va == target || self.nt_table.contains_quiet(va) {
                 continue;
             }
-            let Ok(dec) = decoder::decode_function(pe, va, 0) else {
+            let Ok(one) = compile_one(pe, va, Some(STAGING_MAX_SPEC_ONE_INSNS)) else {
                 continue;
             };
-            let n_insns = dec.instructions.len();
-            if n_insns > STAGING_MAX_SPEC_ONE_INSNS
-                || spec_insns + n_insns > STAGING_MAX_SPEC_INSNS
-            {
+            if spec_insns + one.insns > STAGING_MAX_SPEC_INSNS {
                 continue;
             }
-            let Ok(comp) = lower::compile_function(&dec, 0, true) else {
-                continue;
-            };
-            let mut bytes = comp.bytes.clone();
-            if lower::patch_relocs(&mut bytes, &comp.relocs).is_err() {
-                continue;
-            }
-            spec_insns += n_insns;
-            batch_bytes += aligned(bytes.len());
-            batch.push(StagedFn {
-                va,
-                has_eh: pe.is_eh_entry(va),
-                patched: bytes,
-                unpatched: Some(comp),
-            });
+            spec_insns += one.insns;
+            batch_bytes += aligned(one.staged.patched.len());
+            batch.push(one.staged);
         }
 
         // Publish: heap staging (RW) -> fresh page-aligned arena pages
@@ -233,8 +295,7 @@ impl JitEngine {
         // in transition: insert_tagged (Release) runs only after the RX
         // flip, so lock-free lookup sees either nothing (and waits on
         // compile_lock, then re-checks) or a complete executable pointer.
-        let slices: Vec<&[u8]> = batch.iter().map(|f| f.patched.as_slice()).collect();
-        let ptrs = match self.arena.emit_batch(&slices) {
+        let ptrs = match self.publish_batch_locked(&batch) {
             Ok(p) => p,
             Err(e) => {
                 // Speculative neighbors are dropped unpublished (and not
@@ -244,12 +305,7 @@ impl JitEngine {
                     "[jit] staging emit_batch failed target=0x{target:x} batch={} err={e}; falling back to emit_live",
                     batch.len()
                 );
-                return self.publish_live(
-                    target,
-                    has_eh,
-                    &batch[0].patched,
-                    decoded.instructions.len(),
-                );
+                return self.publish_live(target, has_eh, &batch[0].patched, insns);
             }
         };
         let page = self.arena.page_size() as u64;
@@ -258,18 +314,16 @@ impl JitEngine {
             .map(|f| (f.patched.len() as u64 + page - 1) / page)
             .sum();
         let packed_pages = (batch_bytes as u64 + page - 1) / page;
-        for (f, ptr) in batch.iter().zip(ptrs.iter()) {
-            let func: SeNtFn64 = unsafe { core::mem::transmute(*ptr) };
-            self.nt_table.insert_tagged(f.va, func, f.has_eh);
-        }
         // Persist speculative neighbors in the unchanged cache format, now
         // that they are published; next boot loads them packed as usual.
         if batch.len() > 1 {
             if let Ok(cache_guard) = self.cache.read() {
                 if let Some(ref dc) = *cache_guard {
-                    for f in batch.iter().skip(1) {
-                        if let Some(comp) = &f.unpatched {
-                            dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp);
+                    for (f, ptr) in batch.iter().zip(ptrs.iter()).skip(1) {
+                        if ptr.is_some() {
+                            if let Some(comp) = &f.unpatched {
+                                dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp);
+                            }
                         }
                     }
                 }
@@ -293,7 +347,7 @@ impl JitEngine {
         if n <= 8 || prev == 0 || prev.leading_zeros() != n.leading_zeros() {
             eprintln!(
                 "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={} staging_batches={} staging_funcs={} staging_spec={} staging_bytes={} staging_pages_saved_est={}",
-                decoded.instructions.len(),
+                insns,
                 batch[0].patched.len(),
                 has_eh as u8,
                 self.staging_batches.load(Ordering::Relaxed),
@@ -303,8 +357,83 @@ impl JitEngine {
                 self.staging_pages_saved_est.load(Ordering::Relaxed),
             );
         }
-        let func: SeNtFn64 = unsafe { core::mem::transmute(ptrs[0]) };
+        let ptr = ptrs[0].expect("demanded function was checked absent under compile_lock");
+        let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
         Some((func, has_eh))
+    }
+
+    /// Publish a staged batch. Caller must hold compile_lock. Functions
+    /// already in the table (a concurrent demand/background compile won
+    /// the race) are dropped and reported as None; the rest are packed
+    /// via emit_batch and inserted only after the RX flip, so lock-free
+    /// lookup sees either nothing or a complete executable pointer.
+    /// Returns one slot per input function, in order.
+    pub(crate) fn publish_batch_locked(
+        &self,
+        batch: &[StagedFn],
+    ) -> Result<Vec<Option<*const u8>>, String> {
+        let mut out: Vec<Option<*const u8>> = vec![None; batch.len()];
+        let winner_idx: Vec<usize> = batch
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !self.nt_table.contains_quiet(f.va))
+            .map(|(i, _)| i)
+            .collect();
+        if winner_idx.is_empty() {
+            return Ok(out);
+        }
+        let slices: Vec<&[u8]> = winner_idx
+            .iter()
+            .map(|&i| batch[i].patched.as_slice())
+            .collect();
+        let ptrs = self.arena.emit_batch(&slices)?;
+        for (&i, ptr) in winner_idx.iter().zip(ptrs.iter()) {
+            let f = &batch[i];
+            let func: SeNtFn64 = unsafe { core::mem::transmute(*ptr) };
+            self.nt_table.insert_tagged(f.va, func, f.has_eh);
+            out[i] = Some(*ptr);
+        }
+        Ok(out)
+    }
+
+    /// Background-precompile publish: take compile_lock only for the
+    /// batch publish (memcpy + mprotect + insert, sub-ms for <=128 KiB),
+    /// then append cache records for the winners AFTER releasing it, so
+    /// FUSE I/O never sits on the demand path. Only the winner appends:
+    /// a demand that arrives after publish finds the table entry and does
+    /// not append a duplicate. Crash between publish and append only
+    /// loses the record (recompiled next boot). Returns
+    /// (published, dup_dropped, published_bytes, publish_lock_hold_us).
+    pub(crate) fn publish_precompiled(
+        &self,
+        batch: Vec<StagedFn>,
+    ) -> Result<(usize, usize, u64, u64), String> {
+        let (ptrs, hold_us) = {
+            let _guard = self.compile_lock.lock().unwrap();
+            let start = Instant::now();
+            let ptrs = self.publish_batch_locked(&batch)?;
+            (ptrs, start.elapsed().as_micros() as u64)
+        };
+        let mut published = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(cache_guard) = self.cache.read() {
+            if let Some(ref dc) = *cache_guard {
+                for (f, ptr) in batch.iter().zip(ptrs.iter()) {
+                    if ptr.is_some() {
+                        if let Some(comp) = &f.unpatched {
+                            dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp);
+                        }
+                    }
+                }
+            }
+        }
+        for (f, ptr) in batch.iter().zip(ptrs.iter()) {
+            if ptr.is_some() {
+                published += 1;
+                bytes += f.patched.len() as u64;
+            }
+        }
+        Ok((published, batch.len() - published, bytes, hold_us))
     }
 
     /// Old page-per-function publish, kept as kill-switch/fallback path.
@@ -429,6 +558,8 @@ pub unsafe extern "C" fn w64_jit_init(
     let pe_sha16 = sha256::sha256_hex_prefix(hash_slice, 8);
 
     eng.nt_table.clear();
+    // Invalidate any precompile workers from a previous init.
+    let pre_gen = eng.pre_gen.fetch_add(1, Ordering::Relaxed) + 1;
     let cache_dir_str = if !cache_dir.is_null() {
         CStr::from_ptr(cache_dir).to_str().unwrap_or("")
     } else {
@@ -442,6 +573,7 @@ pub unsafe extern "C" fn w64_jit_init(
         &eng.nt_table,
     );
     eng.cache_loaded_count.store(loaded as u64, Ordering::Relaxed);
+    let cache_path = dc.as_ref().map(|c| c.path().clone());
     *eng.cache.write().unwrap() = dc;
 
     eprintln!(
@@ -455,10 +587,35 @@ pub unsafe extern "C" fn w64_jit_init(
         loaded,
         pe_sha16
     );
-    let mut imgs = eng.images.write().unwrap();
-    imgs.clear();
-    imgs.push(pe);
+    let pe = Arc::new(pe);
+    {
+        let mut imgs = eng.images.write().unwrap();
+        imgs.clear();
+        imgs.push(Arc::clone(&pe));
+    }
+    // 0.4.6: background precompilation of the stale-cache demand manifest.
+    // Auto-gated inside (warm cache / no manifest / kill-switch = zero
+    // threads, one log line). Spawned before the game entry so the work
+    // overlaps the rest of load + loading screens on little cores.
+    precompile::maybe_spawn(
+        eng,
+        pe,
+        cache_dir_str.to_string(),
+        cache_path,
+        pe_sha16,
+        image_size as u64,
+        loaded,
+        pre_gen,
+    );
     0
+}
+
+/// Phase signal for background precompilation duty-cycle, fed by the
+/// Android cache-save thread (presents count + paused flag, ~every 2 s
+/// for the first 600 s, plus immediately on background/foreground).
+#[no_mangle]
+pub extern "C" fn w64_jit_precompile_note(presents: u64, paused: i32) {
+    precompile::note(presents, paused != 0);
 }
 
 #[no_mangle]
@@ -492,7 +649,7 @@ pub unsafe extern "C" fn w64_jit_add_image(
         pe.pdata.len(),
         pe.eh_funcs.len()
     );
-    eng.images.write().unwrap().push(pe);
+    eng.images.write().unwrap().push(Arc::new(pe));
     0
 }
 
@@ -556,5 +713,128 @@ pub extern "C" fn w64_jit_stats(compiled_out: *mut u64, cached_out: *mut u64) {
     }
     if !cached_out.is_null() {
         unsafe { *cached_out = eng.cache_loaded_count.load(Ordering::Relaxed); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn synthetic_pe() -> MappedPe {
+        // Four tiny x86-64 leaf/call functions at 0x1000..0x1040.
+        let mut img = vec![0xCCu8; 0x2000];
+        let put = |img: &mut Vec<u8>, off: usize, bytes: &[u8]| {
+            img[off..off + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut img, 0x1000, &[0x48, 0x89, 0xD8, 0xC3]); // mov rax,rbx; ret
+        put(&mut img, 0x1010, &[0x89, 0xF8, 0x01, 0xD8, 0xC3]); // mov eax,edi; add eax,ebx; ret
+        put(&mut img, 0x1020, &[0xE8, 0xDB, 0xFF, 0xFF, 0xFF, 0xC3]); // call 0x1000; ret
+        put(&mut img, 0x1030, &[0x0F, 0x28, 0xC1, 0xC3]); // movaps xmm0,xmm1; ret
+        let leaked: &'static [u8] = Box::leak(img.into_boxed_slice());
+        let base = 0x1_4000_0000u64;
+        MappedPe {
+            base,
+            bytes: leaked.as_ptr(),
+            size: leaked.len(),
+            pdata: vec![
+                (base + 0x1000, base + 0x1010),
+                (base + 0x1010, base + 0x1020),
+                (base + 0x1020, base + 0x1030),
+                (base + 0x1030, base + 0x1040),
+            ],
+            eh_funcs: HashSet::new(),
+            ro_ranges: vec![(base + 0x1000, base + 0x1040)],
+            code_lo: base + 0x1000,
+            code_hi: base + 0x1040,
+        }
+    }
+
+    #[test]
+    fn compile_one_parallel_is_byte_identical_to_serial() {
+        // The precompile safety premise: compile_one is pure and may run
+        // on background threads concurrently with demand compilation.
+        let pe = synthetic_pe();
+        let vas: Vec<u64> = (0..4).map(|i| pe.base + 0x1000 + i * 0x10).collect();
+        let serial: Vec<(Vec<u8>, Vec<u8>, Vec<(u32, u16)>)> = vas
+            .iter()
+            .map(|&va| {
+                let one = compile_one(&pe, va, None).ok().expect("serial compile");
+                let unpatched = one.staged.unpatched.expect("unpatched kept");
+                (one.staged.patched, unpatched.bytes, unpatched.relocs)
+            })
+            .collect();
+        for _round in 0..8 {
+            let parallel: Vec<(Vec<u8>, Vec<u8>, Vec<(u32, u16)>)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = vas
+                        .iter()
+                        .map(|&va| {
+                            scope.spawn(|| {
+                                let one =
+                                    compile_one(&pe, va, None).ok().expect("parallel compile");
+                                let unpatched = one.staged.unpatched.expect("unpatched kept");
+                                (one.staged.patched, unpatched.bytes, unpatched.relocs)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            assert_eq!(parallel, serial);
+        }
+    }
+
+    #[test]
+    fn concurrent_precompile_publish_same_va_wins_once() {
+        // Demand/background race on one VA: exactly one publish wins, the
+        // loser is dup_dropped, and exactly one cache record is appended.
+        let pe = synthetic_pe();
+        let va = pe.base + 0x1000;
+        let dir = std::env::temp_dir().join(format!("re2_pre_pub_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let eng = JitEngine::new();
+        let sha16 = "0123456789abcdef";
+        let (dc, loaded) = DiskCache::open_and_load(
+            dir.to_str().unwrap(),
+            sha16,
+            pe.size as u64,
+            &eng.arena,
+            &eng.nt_table,
+        );
+        assert_eq!(loaded, 0);
+        let cache_path = dc.as_ref().unwrap().path().clone();
+        *eng.cache.write().unwrap() = dc;
+
+        let mk_batch = || {
+            vec![compile_one(&pe, va, None).ok().expect("compile").staged]
+        };
+        let (r1, r2) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| eng.publish_precompiled(mk_batch()));
+            let b = scope.spawn(|| eng.publish_precompiled(mk_batch()));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (p1, d1, _, _) = r1.expect("publish a");
+        let (p2, d2, _, _) = r2.expect("publish b");
+        assert_eq!(p1 + p2, 1, "exactly one winner");
+        assert_eq!(d1 + d2, 1, "exactly one dup dropped");
+        assert!(eng.nt_table.contains_quiet(va));
+        if let Ok(guard) = eng.cache.read() {
+            if let Some(dc) = &*guard {
+                dc.sync();
+            }
+        }
+        let (_, vas) = crate::cache::stale_manifest(
+            &dir,
+            sha16,
+            pe.size as u64,
+            std::path::Path::new("/nonexistent-exclude"),
+            pe.code_lo,
+            pe.code_hi,
+        )
+        .expect("manifest over written cache");
+        assert_eq!(vas, vec![va], "exactly one appended record");
+        assert!(cache_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

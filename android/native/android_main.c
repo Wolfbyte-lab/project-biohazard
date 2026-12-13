@@ -26,6 +26,7 @@ void hp_wsi_set_hz(uint32_t hz);
 void hp_wsi_pause(int paused, int wait_ms);
 void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void w64_jit_cache_sync(void) __attribute__((weak));
+void w64_jit_precompile_note(unsigned long long presents, int paused) __attribute__((weak));
 void re2LoadCustomVulkanDriver(const char *tempDir);
 void *re2GetVulkanInstanceProcAddr(void);
 const char *re2GetVulkanDriverSummary(void);
@@ -104,11 +105,24 @@ static void *cache_save_thread(void *arg)
 {
     (void)arg;
     /* 0.4.5: first save at 60 s (boot compiles most pipelines early; killing the
-     * app before the old 300 s tick lost them), then every 300 s. */
+     * app before the old 300 s tick lost them), then every 300 s.
+     * 0.4.6: also feed the JIT precompile duty-cycle a phase signal
+     * (presents + paused) every 2 s for its 600 s window; save times are
+     * unchanged (60 s, 360 s, 660 s, then every 300 s). */
+    for (int t = 0; t < 600; t += 2) {
+        if (w64_jit_precompile_note)
+            w64_jit_precompile_note((unsigned long long)hp_present_count(), g_w64_paused);
+        sleep(2);
+        int elapsed = t + 2;
+        if (elapsed == 60 || elapsed == 360) {
+            if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+            if (w64_jit_cache_sync) w64_jit_cache_sync();
+            if (elapsed == 60) w64_log("[boot] phase=cache_save_60s");
+        }
+    }
     sleep(60);
     if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
     if (w64_jit_cache_sync) w64_jit_cache_sync();
-    w64_log("[boot] phase=cache_save_60s");
     for (;;) {
         sleep(300);
         if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
@@ -171,6 +185,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
     (void)userdata;
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
         g_w64_paused = 1;
+        if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 1);
         if (g_astream) {
             SDL_PauseAudioStreamDevice(g_astream);
             SDL_ClearAudioStream(g_astream);
@@ -186,6 +201,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         w64_log("[android] paused (surface detached, heap purged)");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         g_w64_paused = 0;
+        if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 0);
         attach_surface();
         hp_wsi_pause(0, 0);
         if (g_astream) SDL_ResumeAudioStreamDevice(g_astream);
