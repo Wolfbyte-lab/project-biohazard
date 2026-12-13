@@ -50,6 +50,8 @@
     <string name="setting_turbo">Adreno-Turbo: %1$s</string>
     <string name="setting_perf_log">Telemetrie-Log: %1$s</string>
     <string name="setting_jit_compat">JIT-Kompatibilitätsmodus: %1$s</string>
+    <string name="setting_res_idx_fix">Auflösungsindex-Fix: %1$s</string>
+    <string name="status_clear_confirm">Nochmal tippen, um den %1$s-Cache zu leeren. Das erzwingt Neukompilierung beim nächsten Start.</string>
     <string name="setting_cpu_cores">CPU-Kerne: %1$s</string>
     <string name="setting_shader_threads">Shader-Threads: %1$s</string>
     <string name="setting_aspect">Seitenverhältnis: %1$s</string>

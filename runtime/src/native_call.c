@@ -228,7 +228,7 @@ int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, c
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 #endif
 
-enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16 };
+enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16 };
 
 /* ---- the native image: code range (call targets) and whole range (vtables) ---- */
 static uint64_t g_code_lo, g_code_hi, g_img_lo, g_img_hi;
@@ -455,6 +455,25 @@ void w64_native_call(CPU *c, uint64_t fn)
     case NK_RESIZE_BUFFERS:     /* (this, count, w, h, fmt, flags) */
         w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x)", AU(1), AU(2), AU(3), AU(4), AU(5));
         goto generic;
+    case NK_RESIZE_TARGET: {    /* (this, DXGI_MODE_DESC*) w0 h4 refreshNum8 den12 fmt16 scanline20 scaling24 */
+        static uint32_t last_w, last_h, last_fmt;
+        uint32_t w = rd32(A(1)), h = rd32(A(1) + 4), fmt = rd32(A(1) + 16);
+        if (w != last_w || h != last_h || fmt != last_fmt) {
+            last_w = w; last_h = h; last_fmt = fmt;
+            w64_log("[resdiag] ResizeTarget %ux%u refresh %u/%u fmt %u scanline %u scaling %u",
+                    w, h, rd32(A(1) + 8), rd32(A(1) + 12), fmt, rd32(A(1) + 20), rd32(A(1) + 24));
+        }
+        goto generic;
+    }
+    case NK_SET_FULLSCREEN: {   /* (this, BOOL fullscreen, IDXGIOutput*) */
+        static int last_fs = -1;
+        int fs = AU(1) ? 1 : 0;
+        if (fs != last_fs) {
+            last_fs = fs;
+            w64_log("[resdiag] SetFullscreenState(%d, output %#llx)", fs, (unsigned long long)A(2));
+        }
+        goto generic;
+    }
     generic:
     default:
         if (kind >= 40) {

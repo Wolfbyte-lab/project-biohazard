@@ -50,6 +50,8 @@
     <string name="setting_turbo">Adreno Turbo: %1$s</string>
     <string name="setting_perf_log">Telemetry Log: %1$s</string>
     <string name="setting_jit_compat">JIT Compat Mode: %1$s</string>
+    <string name="setting_res_idx_fix">Resolution Index Fix: %1$s</string>
+    <string name="status_clear_confirm">Tap again to clear the %1$s cache. This forces recompilation on next launch.</string>
     <string name="setting_cpu_cores">CPU Cores: %1$s</string>
     <string name="setting_shader_threads">Shader Threads: %1$s</string>
     <string name="setting_aspect">Aspect: %1$s</string>

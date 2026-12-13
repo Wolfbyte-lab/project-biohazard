@@ -514,7 +514,9 @@ impl DiskCache {
         };
         let caps = host_arm64_caps();
         let tso = arm_tso_mode();
-        // Remove stale older-version cache files so upgrades don't leave hundreds of MB behind.
+        // 0.4.5: keep older-version cache files (rollback keeps a warm cache; the
+        // boot complaint was recompiling from zero on every version). They are
+        // never loaded by this build -- only reported. Clear-cache button frees them.
         if let Ok(entries) = fs::read_dir(&dir) {
             let cur_prefix = format!("re2jit-v{CACHE_VERSION}-");
             for entry in entries.flatten() {
@@ -522,8 +524,7 @@ impl DiskCache {
                 if let Some(s) = name.to_str() {
                     if s.starts_with("re2jit-v") && s.ends_with(".bin") && !s.starts_with(&cur_prefix) {
                         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        eprintln!("[jit] cache removing stale {s} ({len} bytes)");
-                        let _ = fs::remove_file(entry.path());
+                        eprintln!("[jit] cache keeping stale {s} ({len} bytes, not loaded by this version)");
                     }
                 }
             }

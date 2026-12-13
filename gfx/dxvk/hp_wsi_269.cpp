@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "src/wsi/wsi_monitor.h"
 
 extern "C" int w64_user32_mode(int i, int* w, int* h);
+extern "C" void w64_log(const char* fmt, ...);
 
 namespace {
 std::mutex g_mu;
@@ -147,6 +149,19 @@ public:
         if (h != monitor() || !m) return false;
         int w = 0, hh = 0;
         if (!w64_user32_mode((int)i, &w, &hh)) return false;
+        {
+            static int resdiag_once = 0;
+            if (!resdiag_once && i == 0) {
+                resdiag_once = 1;
+                char modes_str[512] = "";
+                for (int k = 0, mw = 0, mh = 0; w64_user32_mode(k, &mw, &mh); k++) {
+                    char one[24];
+                    snprintf(one, sizeof one, "%s%dx%d", k ? "," : "", mw, mh);
+                    strncat(modes_str, one, sizeof modes_str - strlen(modes_str) - 1);
+                }
+                w64_log("[resdiag] path=DXGI-WSI modes=[%s]", modes_str);
+            }
+        }
         std::lock_guard<std::mutex> l(g_mu);
         *m = { (uint32_t)w, (uint32_t)hh, { g_screen_hz, 1 }, 32, false };
         return true;

@@ -103,6 +103,12 @@ void w64_shutdown(int code)
 static void *cache_save_thread(void *arg)
 {
     (void)arg;
+    /* 0.4.5: first save at 60 s (boot compiles most pipelines early; killing the
+     * app before the old 300 s tick lost them), then every 300 s. */
+    sleep(60);
+    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+    if (w64_jit_cache_sync) w64_jit_cache_sync();
+    w64_log("[boot] phase=cache_save_60s");
     for (;;) {
         sleep(300);
         if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
@@ -130,7 +136,9 @@ static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
+    w64_log("[boot] phase=load_start");
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
+    w64_log("[boot] phase=load_done entry_start");
     g_rc = w64_run_entry();
     w64_log("[android] game returned %d", g_rc);
     w64_shutdown(g_rc);
@@ -566,11 +574,74 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         have_sig[n] = 0;
         fclose(mf);
     }
-    if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
-
-    int res_idx = 0;
+    /* 0.4.5 resdiag: the mode list is capped at the render size and the seed already
+     * points FullScreenDisplayMode at the render mode (always the last). The remaining
+     * hole is a preserved config whose index the game rewrote. Log both, every boot. */
+    int res_idx = 0, n_modes = 0;
+    char modes_str[512] = "";
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
+        n_modes = i + 1;
+        char one[24];
+        snprintf(one, sizeof one, "%s%dx%d", i ? "," : "", mw, mh);
+        strncat(modes_str, one, sizeof modes_str - strlen(modes_str) - 1);
+    }
+    int cfg_idx = -1;
+    char cfg_win[32] = "?", cfg_fs[16] = "?", cfg_iqr[16] = "?";
+    {
+        FILE *cf = fopen(p, "rb");
+        if (cf) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, cf);
+            buf[n] = 0;
+            fclose(cf);
+            const char *k;
+            if ((k = strstr(buf, "FullScreenDisplayMode=")) != NULL) cfg_idx = atoi(k + 22);
+            if ((k = strstr(buf, "WindowMode=")) != NULL) sscanf(k + 11, "%31[^\r\n]", cfg_win);
+            if ((k = strstr(buf, "FullScreenMode=")) != NULL) sscanf(k + 15, "%15[^\r\n]", cfg_fs);
+            if ((k = strstr(buf, "ImageQualityRate=")) != NULL) sscanf(k + 17, "%15[^\r\n]", cfg_iqr);
+        }
+    }
+    const char *fix_env = getenv("HP_RES_IDX_FIX");
+    int idx_fix = !(fix_env && *fix_env && atoi(fix_env) == 0); /* default ON, toggle is the kill-switch */
+    int sig_match = (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0);
+    w64_log("[resdiag] render=%dx%d modes=[%s] render_idx=%d config_idx=%d window=%s fullscreen=%s iqr=%s idx_fix=%s action=%s",
+            sw, sh, modes_str, res_idx, cfg_idx, cfg_win, cfg_fs, cfg_iqr,
+            idx_fix ? "on" : "off", sig_match ? "kept" : "wrote");
+    if (sig_match) {
+        if (idx_fix && cfg_idx != res_idx) {
+            /* Patch only the FullScreenDisplayMode line, preserving every other setting. */
+            FILE *cf = fopen(p, "rb");
+            if (cf) {
+                fseek(cf, 0, SEEK_END);
+                long sz = ftell(cf);
+                fseek(cf, 0, SEEK_SET);
+                char *buf = (sz > 0 && sz < (1 << 20)) ? malloc((size_t)sz + 64) : NULL;
+                if (buf && fread(buf, 1, (size_t)sz, cf) == (size_t)sz) {
+                    buf[sz] = 0;
+                    char *k = strstr(buf, "FullScreenDisplayMode=");
+                    if (k) {
+                        char *num = k + 22, *end = num;
+                        while (*end && *end != '\r' && *end != '\n') end++;
+                        char tail[64];
+                        snprintf(tail, sizeof tail, "%d", res_idx);
+                        FILE *of = fopen(p, "wb");
+                        if (of) {
+                            fwrite(buf, 1, (size_t)(num - buf), of);
+                            fputs(tail, of);
+                            fwrite(end, 1, strlen(end), of);
+                            fclose(of);
+                            w64_log("[resdiag] patched FullScreenDisplayMode %d -> %d (preserved config)", cfg_idx, res_idx);
+                        }
+                    } else {
+                        w64_log("[resdiag] warn: FullScreenDisplayMode line absent, config left untouched");
+                    }
+                }
+                free(buf);
+            }
+            if (cf) fclose(cf);
+        }
+        return;
     }
 
     const char *tex = low_ram ? "STANDARD" : "HIGH";
@@ -636,8 +707,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram, res_idx, n_modes);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
@@ -928,6 +999,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             getenv("W64_VRAM_MB") && *getenv("W64_VRAM_MB") ? getenv("W64_VRAM_MB") : "auto",
             __atomic_load_n(&g_rumble_mode, __ATOMIC_RELAXED));
     w64_log("[diag] %s", re2GetVulkanDriverSummary());
+    w64_log("[boot] phase=diag render=%dx%d jitCompat=%s resIdxFix=%s", g_sw, g_sh,
+            (getenv("W64_JIT_FULL_RELOAD") && atoi(getenv("W64_JIT_FULL_RELOAD")) != 0) ? "on" : "off",
+            (getenv("HP_RES_IDX_FIX") && atoi(getenv("HP_RES_IDX_FIX")) == 0) ? "off" : "on");
     w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | FrameQ: %d | TbdrSafe: %s | CPU: %s | Shaders: %s | Interlaced: %s | Telemetry: %s | GpuProf: %s | HUD: %s | Turbo: %s | JIT: re2jit-v4",
             g_sw, g_sh, preset, fps_cap, frame_q, tbdr_safe ? "on" : "off",
             getenv("W64_NCPU") && *getenv("W64_NCPU") ? getenv("W64_NCPU") : "auto",

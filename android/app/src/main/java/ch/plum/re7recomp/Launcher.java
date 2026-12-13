@@ -46,7 +46,8 @@ public class Launcher extends Activity {
     static final String PREF_FPS_HUD = "fps_hud";
     static final String PREF_ADRENO_TURBO = "adreno_turbo";
     static final String PREF_PERF_LOG = "perf_log"; // opt-in, default off (0.4.4); a stored value is always respected
-    static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack)
+    static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack); default off
+    static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 2 | 4
     static final String PREF_ASPECT = "aspect_mode";          // full | 16_9 | 16_10 | 4_3
@@ -66,7 +67,8 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
@@ -258,6 +260,8 @@ public class Launcher extends Activity {
         perfLogBtn.setText(getString(R.string.setting_perf_log, getString(perf ? R.string.opt_on : R.string.opt_off)));
         boolean jitCompat = p.getBoolean(PREF_JIT_COMPAT, false);
         jitCompatBtn.setText(getString(R.string.setting_jit_compat, getString(jitCompat ? R.string.opt_on : R.string.opt_off)));
+        boolean resIdxFix = p.getBoolean(PREF_RES_IDX_FIX, true);
+        if (resIdxFixBtn != null) resIdxFixBtn.setText(getString(R.string.setting_res_idx_fix, getString(resIdxFix ? R.string.opt_on : R.string.opt_off)));
 
         String cpus = p.getString(PREF_CPU_CORES, "auto");
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
@@ -411,6 +415,8 @@ public class Launcher extends Activity {
           .append(" hud=").append(p.getBoolean(PREF_FPS_HUD, false))
           .append(" turbo=").append(p.getBoolean(PREF_ADRENO_TURBO, false))
           .append(" perf=").append(p.getBoolean(PREF_PERF_LOG, false))
+          .append(" jitCompat=").append(p.getBoolean(PREF_JIT_COMPAT, false))
+          .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "4")).append('\n');
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
@@ -725,10 +731,17 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_JIT_COMPAT, !p.getBoolean(PREF_JIT_COMPAT, false)).apply();
             updateSettingButtons();
         });
+        resIdxFixBtn = new Button(this);
+        resIdxFixBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_RES_IDX_FIX, !p.getBoolean(PREF_RES_IDX_FIX, true)).apply();
+            updateSettingButtons();
+        });
         settingsRow3.addView(hudBtn, wp);
         settingsRow3.addView(turboBtn, wp);
         settingsRow3.addView(perfLogBtn, wp);
         settingsRow3.addView(jitCompatBtn, wp);
+        settingsRow3.addView(resIdxFixBtn, wp);
         col.addView(settingsRow3);
 
         LinearLayout settingsRow4 = new LinearLayout(this);
@@ -855,6 +868,7 @@ public class Launcher extends Activity {
         if (BuildConfig.LAZY_JIT) {
             clearJitBtn = new Button(this);
             clearJitBtn.setOnClickListener(v -> {
+                if (!confirmClear(1, "JIT")) return;
                 deleteRecursive(jitCacheDir(this));
                 updateJitCacheButton();
                 status.setText(R.string.status_jit_cache_cleared);
@@ -863,6 +877,7 @@ public class Launcher extends Activity {
         }
         clearDxvkBtn = new Button(this);
         clearDxvkBtn.setOnClickListener(v -> {
+            if (!confirmClear(2, "DXVK/pipeline")) return;
             File u = userDir(this);
             deleteRecursive(new File(u, "dxvk_cache"));
             deleteRecursive(new File(u, "dxvk269_cache"));
@@ -876,6 +891,7 @@ public class Launcher extends Activity {
         toolsRow.addView(clearDxvkBtn, wp);
         clearMesaBtn = new Button(this);
         clearMesaBtn.setOnClickListener(v -> {
+            if (!confirmClear(3, "Mesa/driver")) return;
             File u = userDir(this);
             deleteRecursive(new File(u, "mesa_cache"));
             deleteRecursive(new File(getCacheDir(), "mesa_cache"));
@@ -997,6 +1013,18 @@ public class Launcher extends Activity {
         }, "unpack").start();
     }
 
+    /** 2-tap confirm for cache-clear buttons: first tap arms for 3 s and explains the cost. */
+    private boolean confirmClear(int which, String label) {
+        long now = System.currentTimeMillis();
+        if (clearArmWhich == which && now < clearArmUntilMs) {
+            clearArmWhich = 0; clearArmUntilMs = 0;
+            return true;
+        }
+        clearArmWhich = which; clearArmUntilMs = now + 3000;
+        status.setText(getString(R.string.status_clear_confirm, label));
+        return false;
+    }
+
     private void startGame() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         Intent i = new Intent(this, Re7Activity.class);
@@ -1011,6 +1039,7 @@ public class Launcher extends Activity {
         i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
         i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, false));
         i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
+        i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
         i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "4"));
         i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));

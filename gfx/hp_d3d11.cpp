@@ -102,7 +102,7 @@ extern "C" HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter*, D3D_DRIVER_TYPE, HMOD
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
-enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
+enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
@@ -473,6 +473,8 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&IDXGISwapChain::Present), NK_PRESENT },
         { vidx(&IDXGISwapChain1::Present1), NK_PRESENT1 },
         { vidx(&IDXGISwapChain::ResizeBuffers), NK_RESIZE_BUFFERS },
+        { vidx(&IDXGISwapChain::ResizeTarget), NK_RESIZE_TARGET },
+        { vidx(&IDXGISwapChain::SetFullscreenState), NK_SET_FULLSCREEN },
     };
     static const Slot factory[] = {
         { vidx(&IDXGIFactory::CreateSwapChain), NK_CREATE_SC },
@@ -509,8 +511,8 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     if ((k = probe<IDXGIAdapter1>(self, fn, adapter, 2))) return k;
     if ((k = probe<IDXGIOutput6>(self, fn, output, 2))) return k;
     if ((k = probe<IDXGIOutput>(self, fn, output, 1))) return k;
-    if ((k = probe<IDXGISwapChain1>(self, fn, swap, 3))) return k;
-    if ((k = probe<IDXGISwapChain>(self, fn, swap, 3))) return k;
+    if ((k = probe<IDXGISwapChain1>(self, fn, swap, 5))) return k;
+    if ((k = probe<IDXGISwapChain>(self, fn, swap, 5))) return k;
     if ((k = probe<IDXGIFactory2>(self, fn, factory, 2))) return k;
     if ((k = probe<IDXGIFactory>(self, fn, factory, 1))) return k;
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)

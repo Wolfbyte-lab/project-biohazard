@@ -662,6 +662,20 @@ static void enum_display(CPU *c, int wide)
     if (logged < 40) { logged++; w64_log("[user32] EnumDisplaySettings%s(%s, %d) screen %dx%d", wide ? "W" : "A",
                                           A(0) ? "name" : "NULL", m, g_sw, g_sh); }
     if (m < 0) { fill_devmode(A(2), wide, g_sw, g_sh); RET(1); }
+    {
+        static int resdiag_once;
+        if (!resdiag_once) {
+            resdiag_once = 1;
+            char modes_str[512] = "";
+            for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
+                char one[24];
+                snprintf(one, sizeof one, "%s%dx%d", i ? "," : "", mw, mh);
+                strncat(modes_str, one, sizeof modes_str - strlen(modes_str) - 1);
+            }
+            w64_log("[resdiag] path=EnumDisplaySettings%s modes=[%s] hz=%d screen=%dx%d",
+                    wide ? "W" : "A", modes_str, g_hz, g_sw, g_sh);
+        }
+    }
     if (!w64_user32_mode(m, &w, &h)) RET(0);
     fill_devmode(A(2), wide, w, h);
     RET(1);
