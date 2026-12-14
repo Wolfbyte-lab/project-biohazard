@@ -48,3 +48,26 @@ if(W64_LAZY_JIT)
   target_link_libraries(main PRIVATE "${RE2_JIT_LIB}" dl)
 endif()
 set_target_properties(main PROPERTIES LINKER_LANGUAGE CXX)
+
+# ---- software WMV/VC-1 + WMA decode (minimal LGPL FFmpeg, built by tools/build_ffmpeg.sh) ----
+# Android ships no WMV3/VC-1 decoder, so video/x-ms-wmv movies depend on the vendor media
+# stack. Some devices start that decoder and then produce zero frames, which leaves the
+# game's movie prebuffer gate shut. With FFmpeg linked in, runtime/src/mf_ffmpeg.c decodes
+# those movies in software instead; every other mime keeps the MediaCodec path.
+set(RE2_FFMPEG_DIR "${ROOT}/third_party/ffmpeg-android" CACHE PATH "Minimal LGPL FFmpeg built by tools/build_ffmpeg.sh")
+option(RE2_REQUIRE_FFMPEG "Fail the build when the software movie decoder is missing" ON)
+if(EXISTS "${RE2_FFMPEG_DIR}/lib/libavcodec.a")
+  foreach(lib avformat avcodec swresample avutil)
+    add_library(re2_ff_${lib} STATIC IMPORTED)
+    set_target_properties(re2_ff_${lib} PROPERTIES IMPORTED_LOCATION "${RE2_FFMPEG_DIR}/lib/lib${lib}.a")
+  endforeach()
+  target_compile_definitions(main PRIVATE RE2_HAVE_FFMPEG=1)
+  target_include_directories(main PRIVATE "${RE2_FFMPEG_DIR}/include")
+  target_link_libraries(main PRIVATE re2_ff_avformat re2_ff_avcodec re2_ff_swresample re2_ff_avutil)
+  target_link_options(main PRIVATE "-Wl,--exclude-libs,libavformat.a:libavcodec.a:libswresample.a:libavutil.a")
+  message(STATUS "RE7: software WMV/VC-1 + WMA decode enabled (FFmpeg at ${RE2_FFMPEG_DIR})")
+elseif(RE2_REQUIRE_FFMPEG)
+  message(FATAL_ERROR "FFmpeg static libraries missing at ${RE2_FFMPEG_DIR}: run tools/build_ffmpeg.sh (tools/fetch_deps.sh runs it automatically)")
+else()
+  message(STATUS "RE7: software WMV decode DISABLED (no FFmpeg at ${RE2_FFMPEG_DIR})")
+endif()

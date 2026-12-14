@@ -22,6 +22,7 @@
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
 #endif
+#include "mf_sw.h"
 
 extern void w64_shutdown(int code);
 
@@ -526,8 +527,15 @@ typedef struct {
 typedef struct {
     int32_t refs;
     uint32_t len;
+    uint8_t *ext; /* set when the bytes are owned elsewhere (software decode path) */
     uint8_t data[];
 } mf_frame_buf_t;
+
+static inline uint8_t *mf_fb_data(mf_frame_buf_t *fb)
+{
+    if (!fb) return NULL;
+    return fb->ext ? fb->ext : fb->data;
+}
 
 typedef struct {
 #ifdef __ANDROID__
@@ -540,6 +548,8 @@ typedef struct {
     int32_t crop_l, crop_t, crop_r, crop_b;
     int input_eos;
     int output_eos;
+    void *sw;     /* mf_sw_video*: movie decoded in software instead of MediaCodec */
+    void *sw_aud; /* mf_sw_audio*: movie audio decoded in software instead of silence */
 #endif
     uint32_t w, h;
     uint32_t fps_num, fps_den;
@@ -573,14 +583,21 @@ static const mf_guid_t IID_IMFDXGIBuffer_ = { 0xe7174cfa, 0x1c9e, 0x48b1, { 0x88
 
 static void mf_fbuf_release(mf_frame_buf_t *fb)
 {
-    if (fb && __atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) <= 0)
+    if (!fb) return;
+    if (__atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) <= 0) {
+        if (fb->ext) free(fb->ext);
         free(fb);
+    }
 }
 
 static void mf_vid_destroy(mf_vid_t *v)
 {
     if (!v) return;
 #ifdef __ANDROID__
+#ifdef RE2_HAVE_FFMPEG
+    if (v->sw) { mf_sw_video_close((mf_sw_video *)v->sw); v->sw = NULL; }
+    if (v->sw_aud) { mf_sw_audio_close((mf_sw_audio *)v->sw_aud); v->sw_aud = NULL; }
+#endif
     if (v->codec) {
         AMediaCodec_stop(v->codec);
         AMediaCodec_delete(v->codec);
@@ -691,8 +708,53 @@ static int mf_mime_is_wmv(const char *mime)
     return strncmp(mime, "video/x-ms-wmv", 14) == 0 || strncmp(mime, "video/wvc1", 10) == 0;
 }
 
+#ifdef RE2_HAVE_FFMPEG
+/* Software ASF/WMV path: build a video state that decodes with FFmpeg instead of
+ * AMediaExtractor + AMediaCodec. NULL means FFmpeg could not open it and the caller
+ * keeps the vendor decoder path. */
+static mf_vid_t *mf_vid_open_sw(int fd, uint64_t total_bytes, void *reader_ptr)
+{
+    mf_sw_video *sv = mf_sw_video_open(fd, total_bytes);
+    if (!sv) return NULL;
+    mf_vid_t *v = (mf_vid_t *)calloc(1, sizeof(*v));
+    if (!v) { mf_sw_video_close(sv); return NULL; }
+    v->fd = fd;
+    v->sw = sv;
+    v->w = mf_sw_video_width(sv);
+    v->h = mf_sw_video_height(sv);
+    v->stride = (int32_t)v->w;
+    v->slice_h = (int32_t)v->h;
+    v->color_fmt = 21; /* NV12, what mf_sw_video_next hands back */
+    v->crop_r = (int32_t)v->w - 1;
+    v->crop_b = (int32_t)v->h - 1;
+    v->fps_num = mf_sw_video_fps_num(sv);
+    v->fps_den = mf_sw_video_fps_den(sv);
+    v->duration_100ns = mf_sw_video_duration_100ns(sv);
+    pthread_mutex_init(&v->mu, NULL);
+    /* A second demuxer over the same fd for the movie's WMA track; NULL when absent. */
+    v->sw_aud = mf_sw_audio_open(fd, total_bytes);
+    w64_log("[mf-sw] reader %p opened %ux%u @ %u/%u fps via FFmpeg software VC-1 (audio=%s)",
+            reader_ptr, v->w, v->h, v->fps_num, v->fps_den,
+            v->sw_aud ? "ffmpeg-wma" : "none");
+    return v;
+}
+#endif
+
 static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
 {
+#ifdef RE2_HAVE_FFMPEG
+    /* ASF/WMV goes straight to the software decoder. Android ships no VC-1/WMV3 decoder,
+     * so the vendor path depends on the device's media stack; some devices start their
+     * decoder, report a valid format and then never produce a frame. */
+    {
+        uint8_t magic[16] = { 0 };
+        if (pread(fd, magic, 16, 0) == 16 && memcmp(magic, g_asf_header_guid, 16) == 0) {
+            mf_vid_t *sv = mf_vid_open_sw(fd, total_bytes, reader_ptr);
+            if (sv) return sv;
+            w64_log("[mf-diag] software VC-1 open failed, falling back to the vendor decoder");
+        }
+    }
+#endif
     AMediaExtractor *ex = AMediaExtractor_new();
     if (!ex) return NULL;
     media_status_t st = AMediaExtractor_setDataSourceFd(ex, fd, 0, (off64_t)total_bytes);
@@ -858,8 +920,8 @@ static mf_frame_buf_t *mf_vid_repack_nv12(const mf_vid_t *v, const uint8_t *src,
     if (!fb) return NULL;
     fb->refs = 1;
     fb->len = nv12_len;
-    uint8_t *dst_y = fb->data;
-    uint8_t *dst_uv = fb->data + (size_t)w * h;
+    uint8_t *dst_y = mf_fb_data(fb);
+    uint8_t *dst_uv = dst_y + (size_t)w * h;
 
     int32_t stride = v->stride > 0 ? v->stride : (int32_t)w;
     int32_t slice_h = v->slice_h > 0 ? v->slice_h : (int32_t)h;
@@ -918,7 +980,31 @@ static mf_frame_buf_t *mf_vid_repack_nv12(const mf_vid_t *v, const uint8_t *src,
 /* Returns: 1 = decoded frame, 0 = EOS, -1 = error */
 static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *out_ts_100ns)
 {
-    if (!v || !v->codec || !v->ex) return -1;
+    if (!v) return -1;
+#ifdef RE2_HAVE_FFMPEG
+    if (v->sw) {
+        pthread_mutex_lock(&v->mu);
+        uint8_t *data = NULL;
+        size_t len = 0;
+        uint64_t ts = 0;
+        int rc = mf_sw_video_next((mf_sw_video *)v->sw, &data, &len, &ts);
+        if (rc == 1 && data) {
+            mf_frame_buf_t *fb = (mf_frame_buf_t *)calloc(1, sizeof(*fb));
+            if (!fb) { free(data); pthread_mutex_unlock(&v->mu); return -1; }
+            fb->refs = 1;
+            fb->len = (uint32_t)len;
+            fb->ext = data;
+            v->frames_decoded++;
+            if (out_fb) *out_fb = fb; else mf_fbuf_release(fb);
+            if (out_ts_100ns) *out_ts_100ns = ts;
+            pthread_mutex_unlock(&v->mu);
+            return 1;
+        }
+        pthread_mutex_unlock(&v->mu);
+        return rc;
+    }
+#endif
+    if (!v->codec || !v->ex) return -1;
     pthread_mutex_lock(&v->mu);
     if (v->output_eos) { pthread_mutex_unlock(&v->mu); return 0; }
 
@@ -1231,7 +1317,7 @@ static void mf_buf_Lock_(CPU *c)
     uint8_t *ptr;
     uint32_t len;
     if (o && o->fbuf) {
-        ptr = o->fbuf->data;
+        ptr = mf_fb_data(o->fbuf);
         len = o->fbuf->len;
     } else {
         int is_aud = o && o->is_audio;
@@ -1302,6 +1388,23 @@ static void mf_sr_SetCurrentPosition_(CPU *c)
     if (sr) {
         sr->frame_idx = 0;
 #ifdef __ANDROID__
+#ifdef RE2_HAVE_FFMPEG
+        if (sr->vid && sr->vid->sw) {
+            int64_t pos_us = 0;
+            uint64_t pv = A(2);
+            if (pv) {
+                uint16_t vt = rd16(pv);
+                if (vt == 20 || vt == 21) pos_us = (int64_t)(rd64(pv + 8) / 10ull);
+            }
+            pthread_mutex_lock(&sr->vid->mu);
+            mf_sw_video_seek_us((mf_sw_video *)sr->vid->sw, pos_us);
+            if (sr->vid->sw_aud) mf_sw_audio_seek_us((mf_sw_audio *)sr->vid->sw_aud, pos_us);
+            sr->vid->input_eos = 0;
+            sr->vid->output_eos = 0;
+            sr->eos_logged = 0;
+            pthread_mutex_unlock(&sr->vid->mu);
+        } else
+#endif
         if (sr->vid && sr->vid->ex && sr->vid->codec) {
             int64_t pos_us = 0;
             uint64_t pv = A(2);
@@ -1325,6 +1428,15 @@ static void mf_sr_Flush_(CPU *c)
 {
     mf_obj_t *sr = (mf_obj_t *)AP(0);
 #ifdef __ANDROID__
+#ifdef RE2_HAVE_FFMPEG
+    if (sr && sr->vid && sr->vid->sw) {
+        pthread_mutex_lock(&sr->vid->mu);
+        mf_sw_video_flush((mf_sw_video *)sr->vid->sw);
+        if (sr->vid->sw_aud) mf_sw_audio_flush((mf_sw_audio *)sr->vid->sw_aud);
+        pthread_mutex_unlock(&sr->vid->mu);
+        RET(0);
+    }
+#endif
     if (sr && sr->vid && sr->vid->codec) {
         pthread_mutex_lock(&sr->vid->mu);
         AMediaCodec_flush(sr->vid->codec);
@@ -1391,6 +1503,47 @@ static void mf_sr_ReadSample_(CPU *c)
     }
 #endif
 
+#ifdef RE2_HAVE_FFMPEG
+    if (req_audio && sr && sr->vid && sr->vid->sw_aud) {
+        static pthread_mutex_t aud_mu = PTHREAD_MUTEX_INITIALIZER;
+        uint8_t *pcm = NULL;
+        size_t len = 0;
+        uint64_t ts = 0;
+        pthread_mutex_lock(&aud_mu);
+        int ar = mf_sw_audio_next((mf_sw_audio *)sr->vid->sw_aud, &pcm, &len, &ts);
+        pthread_mutex_unlock(&aud_mu);
+        if (ar == 1 && pcm) {
+            mf_frame_buf_t *fb = (mf_frame_buf_t *)calloc(1, sizeof(*fb));
+            if (fb) {
+                fb->refs = 1;
+                fb->len = (uint32_t)len;
+                fb->ext = pcm;
+                mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
+                samp->is_audio = 1;
+                samp->fbuf = fb;
+                samp->sample_time_100ns = ts;
+                samp->sample_dur_100ns = (uint64_t)(len / 4u) * 10000000ull / 48000ull;
+                sr->frame_idx++;
+                sr->total_delivered++;
+                if (pActual) wr32(pActual, 1u);
+                if (pFlags) wr32(pFlags, 0u);
+                if (pTs) wr64(pTs, ts);
+                if (pSample) wr64(pSample, (uint64_t)(uintptr_t)samp);
+                RET(0);
+            }
+            free(pcm);
+        }
+        if (ar == 0) {
+            /* real end of the WMA track */
+            if (pActual) wr32(pActual, 1u);
+            if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
+            if (pTs) wr64(pTs, (uint64_t)idx * 333333ull);
+            if (pSample) wr64(pSample, 0);
+            RET(0);
+        }
+        /* ar < 0: audio decode failed, keep going with the silent PCM shim below */
+    }
+#endif
     if (req_audio && idx < 4u) {
         if (sr && !sr->first_logged) {
             sr->first_logged = 1;

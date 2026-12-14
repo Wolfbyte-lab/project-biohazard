@@ -41,3 +41,8 @@ Building the Android APK fetches and links the following open-source third-party
 
 ## Game Trademarks & Copyright
 All third-party engine and title trademarks belong to their respective owners. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by the original rights holders You must own a legal PC copy of the game (Steam DX11 non-RT branch) to supply the game files.
+
+## FFmpeg (minimal LGPL build: ASF demuxer, VC-1/WMV3 + WMA decoders, libswresample)
+- **Project**: FFmpeg 7.1.1 — <https://ffmpeg.org>
+- **License**: LGPL v2.1 or later (`--disable-gpl --disable-nonfree --disable-version3`; no GPL component is built)
+- **Usage**: Software decode of the game's ASF/WMV cutscene video (VC-1/WMV3) and movie audio (WMA) inside the Media Foundation shim (`runtime/src/mf_ffmpeg.c`), because Android ships no WMV3/VC-1 decoder and some vendor decoders produce zero frames. Built from the pinned upstream tarball by `tools/build_ffmpeg.sh` with a reduced configure line (`--disable-everything` plus the ASF demuxer, the VC-1/WMV3/WMA decoders and libswresample); the build is reproducible from this repository and the object files are relinkable, as the LGPL requires.

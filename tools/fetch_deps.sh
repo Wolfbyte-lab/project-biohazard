@@ -47,4 +47,7 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
   rm -f "$TMPZIP"
 fi
 
+echo "== fetch/build minimal LGPL FFmpeg (software WMV/VC-1 + WMA decode)"
+sh "$ROOT/tools/build_ffmpeg.sh"
+
 echo "third_party ready"
