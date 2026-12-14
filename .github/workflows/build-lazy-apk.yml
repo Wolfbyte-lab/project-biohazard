@@ -41,6 +41,8 @@ jobs:
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
           rm -f third_party
+          mkdir -p third_party/stb
+          [ -s third_party/stb/stb_vorbis.c ] || curl -fsSL -o third_party/stb/stb_vorbis.c https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c
           ./build.sh --lazy
           (cd out && sha256sum ProjectBiohazard-Android-Lazy-*.apk > SHA256SUMS.txt)
           ls -lh out/*.apk out/SHA256SUMS.txt
