@@ -920,6 +920,7 @@ static mf_frame_buf_t *mf_vid_repack_nv12(const mf_vid_t *v, const uint8_t *src,
     if (!fb) return NULL;
     fb->refs = 1;
     fb->len = nv12_len;
+    fb->ext = NULL;
     uint8_t *dst_y = mf_fb_data(fb);
     uint8_t *dst_uv = dst_y + (size_t)w * h;
 

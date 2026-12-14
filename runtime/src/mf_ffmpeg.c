@@ -57,6 +57,7 @@ typedef struct {
     int stream;              /* index of the stream we decode */
     int demux_eof;           /* av_read_frame reported EOF */
     int flush_sent;          /* NULL packet handed to the decoder */
+    int have_pending;        /* c->pkt holds a packet the decoder would not take yet */
     int64_t start_us;        /* timestamp of the first decoded frame */
     int logged_format;
 } sw_ctx;
@@ -186,6 +187,14 @@ static int sw_ctx_send_packet(sw_ctx *c)
         c->flush_sent = 1;
         return 0;
     }
+    if (c->have_pending) {
+        int r = avcodec_send_packet(c->dec, c->pkt);
+        if (r == AVERROR(EAGAIN)) return 1; /* still full, keep it for the next call */
+        av_packet_unref(c->pkt);
+        c->have_pending = 0;
+        if (r < 0 && r != AVERROR_EOF) return -1;
+        return 1;
+    }
     for (;;) {
         int r = av_read_frame(c->fmt, c->pkt);
         if (r < 0) {
@@ -199,8 +208,13 @@ static int sw_ctx_send_packet(sw_ctx *c)
             continue;
         }
         r = avcodec_send_packet(c->dec, c->pkt);
+        if (r == AVERROR(EAGAIN)) {
+            /* Decoder is full: hold on to the packet and retry after draining. */
+            c->have_pending = 1;
+            return 1;
+        }
         av_packet_unref(c->pkt);
-        if (r < 0 && r != AVERROR(EAGAIN)) return -1;
+        if (r < 0 && r != AVERROR_EOF) return -1;
         return 1;
     }
 }
@@ -229,6 +243,7 @@ static void sw_ctx_seek_us(sw_ctx *c, int64_t us)
     av_packet_unref(c->pkt);
     c->demux_eof = 0;
     c->flush_sent = 0;
+    c->have_pending = 0;
     c->start_us = AV_NOPTS_VALUE;
 }
 
@@ -239,6 +254,7 @@ static void sw_ctx_flush(sw_ctx *c)
     av_packet_unref(c->pkt);
     c->demux_eof = 0;
     c->flush_sent = 0;
+    c->have_pending = 0;
     c->start_us = AV_NOPTS_VALUE;
 }
 
