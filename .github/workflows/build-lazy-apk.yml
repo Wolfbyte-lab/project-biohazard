@@ -54,6 +54,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" out
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
+          echo "signing keystore sha256: $(sha256sum work/release.keystore | cut -d' ' -f1)"
 
       - name: Upload Lazy JIT APK artifact
         uses: actions/upload-artifact@v4
