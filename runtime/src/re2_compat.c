@@ -627,6 +627,70 @@ static void mf_vid_update_format(mf_vid_t *v, AMediaFormat *ofmt)
             ow, oh, v->stride, v->slice_h, v->color_fmt, cl, ct, cr, cb);
 }
 
+/* ---- ASF/WMV: pull the video codec-private data out of the ASF Header Object ----
+ * Android itself has no WMV3/VC-1 decoder, so these movies depend entirely on the vendor
+ * extractor and the vendor decoder. The extractor does not always publish csd-0, and a vendor
+ * decoder without it starts and then fails on the first output. The bytes live in the ASF
+ * Header Object, which is already in the temp file we buffered, so read them from there. */
+static const uint8_t g_asf_header_guid[16]       = { 0x30,0x26,0xb2,0x75,0x8e,0x66,0xcf,0x11,0xa6,0xd9,0x00,0xaa,0x00,0x62,0xce,0x6c };
+static const uint8_t g_asf_stream_props_guid[16] = { 0x91,0x07,0xdc,0xb7,0xb7,0xa9,0xcf,0x11,0x8e,0xe6,0x00,0xc0,0x0c,0x20,0x53,0x65 };
+static const uint8_t g_asf_video_media_guid[16]  = { 0xc0,0xef,0x19,0xbc,0x4d,0x5b,0xcf,0x11,0xa8,0xfd,0x00,0x80,0x5f,0x5c,0x44,0x2b };
+
+static uint32_t asf_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t asf_rd64(const uint8_t *p)
+{
+    return (uint64_t)asf_rd32(p) | ((uint64_t)asf_rd32(p + 4) << 32);
+}
+
+/* Returns a malloc'ed copy of the first video stream's codec-private data, or NULL. */
+static uint8_t *asf_video_codec_private(int fd, uint64_t total_bytes, size_t *out_len)
+{
+    *out_len = 0;
+    if (fd < 0 || total_bytes < 64) return NULL;
+    size_t want = total_bytes < 65536ull ? (size_t)total_bytes : 65536u;
+    uint8_t *hdr = (uint8_t *)malloc(want);
+    if (!hdr) return NULL;
+    ssize_t got = pread(fd, hdr, want, 0);
+    if (got < 64 || memcmp(hdr, g_asf_header_guid, 16) != 0) { free(hdr); return NULL; }
+    uint64_t hdr_size = asf_rd64(hdr + 16);
+    if (hdr_size > (uint64_t)got) hdr_size = (uint64_t)got;
+    uint8_t *result = NULL;
+    size_t off = 30; /* GUID(16) + object size(8) + header object count(4) + reserved(2) */
+    while (off + 24 <= (size_t)hdr_size) {
+        const uint8_t *obj = hdr + off;
+        uint64_t osize = asf_rd64(obj + 16);
+        if (osize < 24 || (uint64_t)off + osize > hdr_size) break;
+        if (memcmp(obj, g_asf_stream_props_guid, 16) == 0 && osize >= 78) {
+            /* Stream Type GUID at +24, type-specific data length at +64, data at +78 */
+            uint32_t ts_len = asf_rd32(obj + 64);
+            const uint8_t *ts = obj + 78;
+            if (memcmp(obj + 24, g_asf_video_media_guid, 16) == 0 && ts_len >= 40 &&
+                (uint64_t)(ts - hdr) + 40 <= hdr_size) {
+                uint32_t bi_size = asf_rd32(ts); /* BITMAPINFOHEADER biSize; codec data follows it */
+                if (bi_size > 40 && bi_size <= ts_len && (uint64_t)(ts - hdr) + bi_size <= hdr_size) {
+                    size_t n = (size_t)bi_size - 40u;
+                    uint8_t *cp = (uint8_t *)malloc(n);
+                    if (cp) { memcpy(cp, ts + 40, n); result = cp; *out_len = n; }
+                }
+                break;
+            }
+        }
+        off += (size_t)osize;
+    }
+    free(hdr);
+    return result;
+}
+
+static int mf_mime_is_wmv(const char *mime)
+{
+    if (!mime) return 0;
+    return strncmp(mime, "video/x-ms-wmv", 14) == 0 || strncmp(mime, "video/wvc1", 10) == 0;
+}
+
 static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
 {
     AMediaExtractor *ex = AMediaExtractor_new();
@@ -681,15 +745,38 @@ static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
 
     AMediaExtractor_selectTrack(ex, (size_t)vtrack);
 
+    /* WMV3/VC-1: make sure the decoder has the codec-private data before configure. */
+    size_t csd_own_len = 0;
+    uint8_t *csd_own = NULL;
+    int csd_from_extractor = 0;
+    {
+        void *csd_ptr = NULL;
+        size_t csd_len = 0;
+        if (AMediaFormat_getBuffer(vfmt, "csd-0", &csd_ptr, &csd_len) && csd_len > 0) {
+            csd_from_extractor = 1;
+        } else if (mf_mime_is_wmv(vmime)) {
+            csd_own = asf_video_codec_private(fd, total_bytes, &csd_own_len);
+            if (csd_own) AMediaFormat_setBuffer(vfmt, "csd-0", csd_own, csd_own_len);
+        }
+    }
+    {
+        const char *fstr = AMediaFormat_toString(vfmt);
+        w64_log("[mf-diag] track format: %s", fstr ? fstr : "(null)");
+    }
+
     /* Prefer hardware decoder configured for NV12 (COLOR_FormatYUV420SemiPlanar = 21);
-     * fall back to default output format or Google C2 software AVC decoder if needed. */
+     * fall back to default output format or Google C2 software AVC decoder if needed.
+     * For WMV/VC-1 leave the colour format alone so the vendor decoder picks its own. */
     AMediaCodec *codec = AMediaCodec_createDecoderByType(vmime);
     if (codec) {
-        AMediaFormat_setInt32(vfmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
+        if (!mf_mime_is_wmv(vmime))
+            AMediaFormat_setInt32(vfmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
         if (AMediaCodec_configure(codec, vfmt, NULL, NULL, 0) != AMEDIA_OK) {
+            w64_log("[mf-diag] configure failed for %s, retrying with the raw track format", vmime);
             AMediaCodec_delete(codec);
             codec = AMediaCodec_createDecoderByType(vmime);
             AMediaFormat *vfmt2 = AMediaExtractor_getTrackFormat(ex, (size_t)vtrack);
+            if (vfmt2 && csd_own) AMediaFormat_setBuffer(vfmt2, "csd-0", csd_own, csd_own_len);
             if (codec && (!vfmt2 || AMediaCodec_configure(codec, vfmt2, NULL, NULL, 0) != AMEDIA_OK)) {
                 AMediaCodec_delete(codec);
                 codec = NULL;
@@ -711,6 +798,7 @@ static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
         w64_log("[mf-codec] reader %p failed to start decoder for %s %dx%d (AMediaCodec_start status=%d)",
                 reader_ptr, vmime, w, h, (int)start_status);
         if (codec) AMediaCodec_delete(codec);
+        if (csd_own) free(csd_own);
         AMediaFormat_delete(vfmt);
         AMediaExtractor_delete(ex);
         return NULL;
@@ -722,12 +810,21 @@ static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
         void *csd0_ptr = NULL;
         size_t csd0_size = 0;
         int csd0_ok = AMediaFormat_getBuffer(vfmt, "csd-0", &csd0_ptr, &csd0_size) && csd0_size > 0;
-        if (csd0_ok)
-            w64_log("[mf-diag] mime=%s decoder=%s csd0=%zu bytes", vmime, dec_show, csd0_size);
-        else
+        const char *csd_src = csd_from_extractor ? "extractor" : (csd_own ? "built-from-asf" : "none");
+        if (csd0_ok) {
+            char head[3 * 16 + 1];
+            size_t hn = csd0_size < 16 ? csd0_size : 16, hp = 0;
+            const uint8_t *cb = (const uint8_t *)csd0_ptr;
+            for (size_t i = 0; i < hn; i++) hp += (size_t)snprintf(head + hp, sizeof head - hp, "%02x", cb[i]);
+            head[hp] = 0;
+            w64_log("[mf-diag] mime=%s decoder=%s csd0=%zu bytes (%s) head=%s",
+                    vmime, dec_show, csd0_size, csd_src, head);
+        } else {
             w64_log("[mf-diag] mime=%s decoder=%s csd0=MISSING", vmime, dec_show);
+        }
         if (dec_name) AMediaCodec_releaseName(codec, dec_name);
     }
+    if (csd_own) { free(csd_own); csd_own = NULL; }
 
     mf_vid_t *v = (mf_vid_t *)calloc(1, sizeof(*v));
     v->fd = fd;
