@@ -113,6 +113,13 @@ LIFTED=$("$NM" -D android/app/src/main/jniLibs/arm64-v8a/libmain.so 2>/dev/null 
 "$READELF" -lW android/app/src/main/jniLibs/arm64-v8a/libmain.so | grep LOAD
 echo "Clean-room ELF check PASS (0 lifted symbols)"
 
+# The software movie decoder has to be really linked in: without it WMV cutscenes silently
+# fall back to the vendor decoder, which is the thing that decodes zero frames.
+strings android/app/src/main/jniLibs/arm64-v8a/libmain.so | grep -q 'software VC-1 decode ready' \
+  && echo "software WMV/VC-1 decode (FFmpeg) present in libmain.so" \
+  || { echo "ERROR: FFmpeg software movie decoder missing from libmain.so"; exit 1; }
+ls -l android/app/src/main/jniLibs/arm64-v8a/libmain.so
+
 echo "== 6/7 generate procedural launcher icons"
 if [ ! -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ] || [ ! -f docs/icon_512.png ] || [ -n "$FORCE" ]; then
   python3 tools/make_icon.py android/app/src/main/res
