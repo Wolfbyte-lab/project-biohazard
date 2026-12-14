@@ -45,6 +45,7 @@ jobs:
           [ -s third_party/stb/stb_vorbis.c ] || curl -fsSL -o third_party/stb/stb_vorbis.c https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c
           if [ ! -d third_party/dxvk-gplall/.git ]; then git clone -q --depth 1 --branch GPLALL-master-2.6.9 --recurse-submodules --shallow-submodules https://github.com/Digger1955/dxvk-gplall.git third_party/dxvk-gplall; fi
           ./build.sh --lazy
+          sudo rm -f out/SHA256SUMS.txt
           (cd out && sha256sum ProjectBiohazard-Android-Lazy-*.apk > SHA256SUMS.txt)
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
