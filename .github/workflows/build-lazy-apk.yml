@@ -37,6 +37,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
+      - name: Restore or create the signing keystore
+        uses: actions/cache@v4
+        with:
+          path: work/release.keystore
+          key: re7-signing-keystore-v1
+
       - name: Build clean-room Lazy JIT APK
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
