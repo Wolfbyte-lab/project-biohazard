@@ -17,6 +17,16 @@ on:
         type: string
         required: false
         default: 'v0.1.0-lazy'
+      aot:
+        description: 'Build the AOT APK: downloads the game image from GoFile and precompiles it'
+        type: boolean
+        required: false
+        default: false
+      gofile_code:
+        description: 'GoFile content code or share URL that holds re7.exe (AOT builds only)'
+        type: string
+        required: false
+        default: 'https://gofile.io/d/AhUHBKjV'
 
 permissions:
   contents: write
@@ -24,7 +34,7 @@ permissions:
 jobs:
   build-lazy-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,6 +53,17 @@ jobs:
           path: work/release.keystore
           key: re7-signing-keystore-v1
 
+      - name: Fetch the game image for the AOT bundle
+        if: ${{ inputs.aot }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/game
+          python3 tools/fetch_gofile.py "${{ inputs.gofile_code }}" work/game/re7.exe
+          python3 -c "import sys; head=open('work/game/re7.exe','rb').read(2); print('magic bytes:', head); sys.exit(0 if head==b'MZ' else 'not a PE image')"
+          ls -l work/game/re7.exe
+          sha256sum work/game/re7.exe
+          df -h
+
       - name: Build clean-room Lazy JIT APK
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
@@ -50,7 +71,11 @@ jobs:
           mkdir -p third_party/stb
           [ -s third_party/stb/stb_vorbis.c ] || curl -fsSL -o third_party/stb/stb_vorbis.c https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c
           if [ ! -d third_party/dxvk-gplall/.git ]; then git clone -q --depth 1 --branch GPLALL-master-2.6.9 --recurse-submodules --shallow-submodules https://github.com/Digger1955/dxvk-gplall.git third_party/dxvk-gplall; fi
-          ./build.sh --lazy
+          if [ "${{ inputs.aot }}" = "true" ]; then
+            JOBS=4 ./build.sh --aot work/game/re7.exe --caps 0 --tso 3 --jobs 4
+          else
+            ./build.sh --lazy
+          fi
           sudo chown -R "$(id -u):$(id -g)" out
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
@@ -61,7 +86,7 @@ jobs:
         with:
           name: re7-lazy-apk
           path: |
-            out/ProjectBiohazard-Android-Lazy-*.apk
+            out/*.apk
             out/SHA256SUMS.txt
           retention-days: 30
 
