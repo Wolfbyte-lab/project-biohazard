@@ -706,12 +706,27 @@ static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
         }
         if (vfmt2) AMediaFormat_delete(vfmt2);
     }
-    if (!codec || AMediaCodec_start(codec) != AMEDIA_OK) {
-        w64_log("[mf-codec] reader %p failed to start decoder for %s %dx%d", reader_ptr, vmime, w, h);
+    media_status_t start_status = codec ? AMediaCodec_start(codec) : AMEDIA_ERROR_UNKNOWN;
+    if (!codec || start_status != AMEDIA_OK) {
+        w64_log("[mf-codec] reader %p failed to start decoder for %s %dx%d (AMediaCodec_start status=%d)",
+                reader_ptr, vmime, w, h, (int)start_status);
         if (codec) AMediaCodec_delete(codec);
         AMediaFormat_delete(vfmt);
         AMediaExtractor_delete(ex);
         return NULL;
+    }
+    {
+        char *dec_name = NULL;
+        const char *dec_show = "(unknown)";
+        if (AMediaCodec_getName(codec, &dec_name) == AMEDIA_OK && dec_name) dec_show = dec_name;
+        void *csd0_ptr = NULL;
+        size_t csd0_size = 0;
+        int csd0_ok = AMediaFormat_getBuffer(vfmt, "csd-0", &csd0_ptr, &csd0_size) && csd0_size > 0;
+        if (csd0_ok)
+            w64_log("[mf-diag] mime=%s decoder=%s csd0=%zu bytes", vmime, dec_show, csd0_size);
+        else
+            w64_log("[mf-diag] mime=%s decoder=%s csd0=MISSING", vmime, dec_show);
+        if (dec_name) AMediaCodec_releaseName(codec, dec_name);
     }
 
     mf_vid_t *v = (mf_vid_t *)calloc(1, sizeof(*v));
@@ -819,14 +834,20 @@ static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *ou
                 if (in_buf && in_cap > 0) {
                     ssize_t n = AMediaExtractor_readSampleData(v->ex, in_buf, in_cap);
                     if (n < 0) {
-                        AMediaCodec_queueInputBuffer(v->codec, (size_t)in_idx, 0, 0, 0,
+                        media_status_t qst = AMediaCodec_queueInputBuffer(v->codec, (size_t)in_idx, 0, 0, 0,
                                                      AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+                        if (qst != AMEDIA_OK)
+                            w64_log("[mf-diag] queueInputBuffer(EOS) status=%d size=0 pts=0 flags=%#x",
+                                    (int)qst, (unsigned)AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
                         v->input_eos = 1;
                     } else {
                         int64_t pts = AMediaExtractor_getSampleTime(v->ex);
                         uint32_t flags = AMediaExtractor_getSampleFlags(v->ex);
-                        AMediaCodec_queueInputBuffer(v->codec, (size_t)in_idx, 0, (size_t)n,
+                        media_status_t qst = AMediaCodec_queueInputBuffer(v->codec, (size_t)in_idx, 0, (size_t)n,
                                                      pts > 0 ? (uint64_t)pts : 0ull, flags);
+                        if (qst != AMEDIA_OK)
+                            w64_log("[mf-diag] queueInputBuffer status=%d size=%zu pts=%lld flags=%#x",
+                                    (int)qst, (size_t)n, (long long)pts, flags);
                         AMediaExtractor_advance(v->ex);
                     }
                 }
@@ -844,8 +865,9 @@ static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *ou
         if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED || out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
             continue;
         if (out_idx < 0) {
+            w64_log("[mf-diag] dequeueOutputBuffer=%zd", out_idx);
             pthread_mutex_unlock(&v->mu);
-            return -1;
+            return (int)out_idx;
         }
 
         size_t out_cap = 0;
@@ -1254,11 +1276,21 @@ static void mf_sr_ReadSample_(CPU *c)
             w64_log("[mf-codec] reader %p reached EOS after %u decoded frames (rc=%d)",
                     (void *)sr, sr->vid->frames_decoded, dr);
         }
-        if (pActual) wr32(pActual, 0u);
-        if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
-        if (pTs) wr64(pTs, (uint64_t)idx * 333333ull);
-        if (pSample) wr64(pSample, 0);
-        RET(0);
+        if (sr->vid->frames_decoded == 0) {
+            /* A decoder that produced no frames at all is dropped, and this reader falls
+             * through to the 16-black-frame + EOS shim below instead of hanging. */
+            mf_vid_t *dead = sr->vid;
+            sr->vid = NULL;
+            mf_vid_destroy(dead);
+            w64_log("[mf-diag] reader %p dropped decoder after 0 decoded frames, using black-frame shim",
+                    (void *)sr);
+        } else {
+            if (pActual) wr32(pActual, 0u);
+            if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
+            if (pTs) wr64(pTs, (uint64_t)idx * 333333ull);
+            if (pSample) wr64(pSample, 0);
+            RET(0);
+        }
     }
 #endif
 
