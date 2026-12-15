@@ -1988,6 +1988,37 @@ replace("src/dxvk/dxvk_context.cpp",
         "    if (m_flags.test(DxvkContextFlag::GpRenderPassBound)) {\n"
         "      if (m_profFrame) m_profReadback++;\n")
 
+# ---- Android: a guest full-screen request is a no-op ----------------------
+# The activity already covers the whole display, so DXGI's exclusive-fullscreen
+# path has nothing left to change - but RE7 reacts to the state flip by reworking
+# its own output path, and on an Adreno 640 that is the difference between the
+# borderless frame rate and single digits. Remember the request, report it back
+# through GetFullscreenState/GetDesc so the game's menu agrees, and keep the swap
+# chain windowed so the fast borderless path stays in use.
+DSFS = "src/dxgi/dxgi_swapchain.cpp"
+replace(DSFS, 'extern "C" uint64_t w64_qpc(void);',
+        'extern "C" uint64_t w64_qpc(void);\n'
+        'namespace { int g_hp_pretend_fs = 0; }   /* hp: full screen belongs to the Android surface */')
+replace(DSFS, "    if (pFullscreen != nullptr)\n      *pFullscreen = !m_descFs.Windowed;",
+        "    if (pFullscreen != nullptr)\n      *pFullscreen = g_hp_pretend_fs ? TRUE : !m_descFs.Windowed;")
+replace(DSFS, "    *pDesc = m_descFs;\n    return S_OK;",
+        "    *pDesc = m_descFs;\n    if (g_hp_pretend_fs) pDesc->Windowed = FALSE;\n    return S_OK;")
+replace(DSFS, "    pDesc->Windowed             = m_descFs.Windowed;",
+        "    pDesc->Windowed             = g_hp_pretend_fs ? FALSE : m_descFs.Windowed;")
+replace(DSFS,
+        "    if (m_descFs.Windowed && Fullscreen)\n"
+        "      return this->EnterFullscreenMode(pTarget);\n"
+        "    else if (!m_descFs.Windowed && !Fullscreen)\n"
+        "      return this->LeaveFullscreenMode();\n"
+        "    \n"
+        "    return S_OK;",
+        "    /* hp: keep the swap chain windowed. The Android surface already fills the\n"
+        "     * display, and the exclusive-fullscreen transition is what made the guest\n"
+        "     * rework its output path and tank the frame rate. */\n"
+        "    g_hp_pretend_fs = Fullscreen ? 1 : 0;\n"
+        "    Logger::info(str::format(\"DXGI: SetFullscreenState(\", Fullscreen, \") kept windowed (hp)\"));\n"
+        "    return S_OK;")
+
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-re2-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
 (args.output / "PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n")
