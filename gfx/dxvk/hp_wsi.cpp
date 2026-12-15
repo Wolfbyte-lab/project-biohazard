@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,9 +34,18 @@
 #include "src/wsi/wsi_window.h"
 #include "src/wsi/wsi_monitor.h"
 #include "src/dxvk/dxvk_platform_exts.h"
+#include "src/util/log/log.h"
 
-/* the port's log sink (gfx/hp_d3d11.cpp), so these notices land in the runtime log */
-void w64_log(const char* fmt, ...);
+/* Notices go through DXVK's logger at warn level: the port forwards warn and above into the
+ * runtime log, and the port's own w64_log is not linked into this library. */
+static void hp_wsi_notice(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    Logger::warn(std::string(buf));
+}
 
 namespace {
 std::mutex g_mu;
@@ -86,7 +96,7 @@ void hp_wsi_set_screen(uint32_t w, uint32_t h) {
         g_surf_w = w; g_surf_h = h;
         const char *ss = getenv("W64_SURFACE_SIZE");
         if (ss && *ss) { unsigned a = 0, b = 0; if (sscanf(ss, "%ux%u", &a, &b) == 2 && a >= 320 && b >= 240) { g_surf_w = a; g_surf_h = b; } }
-        w64_log("[wsi] surface %ux%u, render %ux%u (hp)", g_surf_w, g_surf_h, w, h);
+        hp_wsi_notice("[wsi] surface %ux%u, render %ux%u (hp)", g_surf_w, g_surf_h, w, h);
     }
     if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)g_surf_w, (int32_t)g_surf_h, 0);
 }
@@ -106,7 +116,7 @@ extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
     if (*w > g_screen_w || *h > g_screen_h) {
         uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
         uint32_t ch = *h > g_screen_h ? g_screen_h : *h;
-        w64_log("[wsi] backbuffer %ux%u clamped to %ux%u (hp)", *w, *h, cw, ch);
+        hp_wsi_notice("[wsi] backbuffer %ux%u clamped to %ux%u (hp)", *w, *h, cw, ch);
         *w = cw; *h = ch;
     }
 #else
@@ -123,7 +133,7 @@ extern "C" void hp_wsi_pin_surface(void) {
     uint32_t ph = g_surf_h ? g_surf_h : g_screen_h;
     if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)pw, (int32_t)ph, 0) == 0) {
         g_buf_w = pw; g_buf_h = ph;
-        if (!logged++) w64_log("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u) (hp)", pw, ph, g_screen_w, g_screen_h);
+        if (!logged++) hp_wsi_notice("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u) (hp)", pw, ph, g_screen_w, g_screen_h);
     }
 #endif
 }
