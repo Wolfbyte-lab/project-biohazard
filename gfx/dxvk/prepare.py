@@ -2140,6 +2140,12 @@ replace("src/vulkan/vulkan_presenter.cpp",
         "     * swap chain images come out at the same size as the guest back buffer. */\n"
         "    hp_wsi_pin_surface();\n")
 
+# hp_wsi_target_size lives in gfx/dxvk/hp_wsi.cpp; declare it at file scope (a linkage
+# specification is not allowed inside a function body).
+replace("src/dxvk/dxvk_context.cpp",
+        "namespace dxvk {\n",
+        "extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);\n\nnamespace dxvk {\n", 1)
+
 # ---- report the guest viewport / scissor / render target, from numbers ----
 replace("src/dxvk/dxvk_context.cpp",
         "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
@@ -2168,7 +2174,6 @@ replace("src/dxvk/dxvk_context.cpp",
         "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
         "    /* hp: clamp an oversized viewport and scissor onto the render target. */\n"
         "    {\n"
-        "      extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);\n"
         "      uint32_t tw = 0, th = 0;\n"
         "      if (m_state.om.renderTargets.color[0].view != nullptr) {\n"
         "        VkExtent3D e = m_state.om.renderTargets.color[0].view->imageInfo().extent;\n"
