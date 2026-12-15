@@ -33,6 +33,9 @@
 #include "src/wsi/wsi_monitor.h"
 #include "src/dxvk/dxvk_platform_exts.h"
 
+/* the port's log sink (gfx/hp_d3d11.cpp), so these notices land in the runtime log */
+void w64_log(const char* fmt, ...);
+
 namespace {
 std::mutex g_mu;
 uint32_t g_screen_w = 1280, g_screen_h = 720, g_screen_hz = 60;
@@ -78,6 +81,37 @@ void hp_wsi_set_screen(uint32_t w, uint32_t h) {
 void hp_wsi_set_hz(uint32_t hz) {
     std::lock_guard<std::mutex> l(g_mu);
     if (hz >= 24 && hz <= 240) g_screen_hz = hz;
+}
+
+/* The launcher's resolution is the ceiling for the whole chain: the guest's back buffer,
+ * the swap chain images and the Android surface all have to be that size, or present has a
+ * mismatch to resolve every frame. gfx/dxvk/prepare.py calls these from DXGI and from the
+ * presenter. */
+extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> l(g_mu);
+    if (!g_screen_fixed || !w || !h || !*w || !*h) return;
+    if (*w > g_screen_w || *h > g_screen_h) {
+        uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
+        uint32_t ch = *h > g_screen_h ? g_screen_h : *h;
+        w64_log("[wsi] backbuffer %ux%u clamped to %ux%u (hp)", *w, *h, cw, ch);
+        *w = cw; *h = ch;
+    }
+#else
+    (void)w; (void)h;
+#endif
+}
+
+extern "C" void hp_wsi_pin_surface(void) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> l(g_mu);
+    static int logged = 0;
+    if (!g_screen_fixed || !g_window) return;
+    if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0) == 0) {
+        g_buf_w = g_screen_w; g_buf_h = g_screen_h;
+        if (!logged++) w64_log("[wsi] surface pinned to %ux%u for the swap chain (hp)", g_screen_w, g_screen_h);
+    }
+#endif
 }
 
 void* hp_wsi_set_window(ANativeWindow* window) {
