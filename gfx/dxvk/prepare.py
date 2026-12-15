@@ -2078,45 +2078,6 @@ replace("src/d3d11/d3d11_swapchain.cpp",
         "    }\n"
         "    CreateFrameLatencyEvent();\n")
 
-# ---- the guest lays its frame out for the mode it asked for, the target is the clamped size ----
-# DXVK passes the guest viewport to Vulkan unchanged and the render target clips it, which is the
-# cropped picture (a 1280x720 frame into a 1280x576 back buffer loses its bottom fifth). Scale the
-# viewport and the scissor to the target instead, so the whole frame is drawn into it.
-replace("src/dxvk/dxvk_context.cpp",
-        "    for (uint32_t i = 0; i < viewportCount; i++) {\n"
-        "      m_state.vp.viewports[i]    = viewports[i];\n"
-        "      m_state.vp.scissorRects[i] = scissorRects[i];\n",
-        "    for (uint32_t i = 0; i < viewportCount; i++) {\n"
-        "      m_state.vp.viewports[i]    = viewports[i];\n"
-        "      m_state.vp.scissorRects[i] = scissorRects[i];\n"
-        "\n"
-        "      /* hp: scale a viewport that is larger than the bound render target instead of letting\n"
-        "       * the target clip it (the clamped swap chain back buffer). */\n"
-        "      if (m_state.om.renderTargets.color[0].view != nullptr\n"
-        "       && m_state.vp.scissorRects[i].extent.width && m_state.vp.scissorRects[i].extent.height) {\n"
-        "        VkExtent3D rte = m_state.om.renderTargets.color[0].view->imageInfo().extent;\n"
-        "        float vw = m_state.vp.viewports[i].width, vh = m_state.vp.viewports[i].height;\n"
-        "        if (rte.width && rte.height && vw > 0.0f && vh > 0.0f\n"
-        "         && (vw > float(rte.width) + 0.5f || vh > float(rte.height) + 0.5f)) {\n"
-        "          float sx = float(rte.width) / vw, sy = float(rte.height) / vh;\n"
-        "          m_state.vp.viewports[i].x *= sx;\n"
-        "          m_state.vp.viewports[i].y *= sy;\n"
-        "          m_state.vp.viewports[i].width  = vw * sx;\n"
-        "          m_state.vp.viewports[i].height = vh * sy;\n"
-        "          VkRect2D& sc = m_state.vp.scissorRects[i];\n"
-        "          int32_t x0 = int32_t(float(sc.offset.x) * sx);\n"
-        "          int32_t y0 = int32_t(float(sc.offset.y) * sy);\n"
-        "          int32_t x1 = int32_t(float(sc.offset.x + int32_t(sc.extent.width)) * sx);\n"
-        "          int32_t y1 = int32_t(float(sc.offset.y + int32_t(sc.extent.height)) * sy);\n"
-        "          sc.offset = VkOffset2D { x0, y0 };\n"
-        "          sc.extent = VkExtent2D { uint32_t(x1 > x0 ? x1 - x0 : 0), uint32_t(y1 > y0 ? y1 - y0 : 0) };\n"
-        "          static int hp_vp_n = 0;\n"
-        "          if (hp_vp_n < 4) { hp_vp_n++; Logger::warn(str::format(\"hp: viewport \", vw, \"x\", vh,\n"
-        "            \" scaled to render target \", rte.width, \"x\", rte.height, \" (hp)\")); }\n"
-        "        }\n"
-        "      }\n")
-
-# the swap chain and the surface follow the same size
 replace("src/vulkan/vulkan_presenter.cpp",
         "namespace dxvk::vk {",
         'extern \"C\" void hp_wsi_pin_surface(void);   /* hp: gfx/dxvk/hp_wsi.cpp */\n\n'
@@ -2146,58 +2107,61 @@ replace("src/dxvk/dxvk_context.cpp",
         "namespace dxvk {\n",
         "extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);\n\nnamespace dxvk {\n", 1)
 
-# ---- report the guest viewport / scissor / render target, from numbers ----
+# ---- the guest's frame is laid out for its own size, the target is the launcher's ----
+# DXVK hands the guest viewport to Vulkan unchanged and the render target clips it, which is the
+# cropped picture: a frame laid out for 1920x1080 drawn into the launcher's smaller back buffer
+# keeps only its top-left region, so the centre of the frame lands at the bottom-right of the crop.
+# The target is only known when the draw happens - the guest often sets its viewport before it binds
+# the render target, and one stored viewport state is reused across targets - so the fit is applied
+# here, per draw, to a copy of the state, and the guest's own viewport is left untouched.
 replace("src/dxvk/dxvk_context.cpp",
-        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
-        "    /* hp: the picture geometry, from numbers. */\n"
-        "    {\n"
-        "      static int hp_n = 0;\n"
-        "      if (hp_n < 6 && viewportCount) {\n"
-        "        hp_n++;\n"
-        "        VkExtent3D te = m_state.om.renderTargets.color[0].view != nullptr\n"
-        "          ? m_state.om.renderTargets.color[0].view->imageInfo().extent : VkExtent3D { 0, 0, 0 };\n"
-        "        Logger::warn(str::format(\"hp: viewport \", int32_t(m_state.vp.viewports[0].x), \",\",\n"
-        "          int32_t(m_state.vp.viewports[0].y), \" \", int32_t(m_state.vp.viewports[0].width), \"x\",\n"
-        "          int32_t(m_state.vp.viewports[0].height), \" scissor \", m_state.vp.scissorRects[0].offset.x, \",\",\n"
-        "          m_state.vp.scissorRects[0].offset.y, \" \", m_state.vp.scissorRects[0].extent.width, \"x\",\n"
-        "          m_state.vp.scissorRects[0].extent.height, \" target \", te.width, \"x\", te.height, \" (hp)\"));\n"
-        "      }\n"
-        "    }\n"
-        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n")
-
-# ---- force an oversized guest viewport and scissor onto the render target ----
-# The guest lays its frame out for the 1920x1080 swap chain it asked for while the target is the
-# clamped 1280x576, so its centre lands at the bottom-right of the crop. Setting the viewport and
-# scissor to the target draws the whole frame into it. The render target may not be bound yet when
-# the guest sets its viewport, so the port's own render size is the fallback.
-replace("src/dxvk/dxvk_context.cpp",
-        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
-        "    /* hp: clamp an oversized viewport and scissor onto the render target. */\n"
-        "    {\n"
-        "      uint32_t tw = 0, th = 0;\n"
+        "      uint32_t viewportCount = m_state.gp.state.rs.viewportCount();\n"
+        "      m_cmd->cmdSetViewport(0, viewportCount, m_state.vp.viewports.data());\n"
+        "      m_cmd->cmdSetScissor (0, viewportCount, m_state.vp.scissorRects.data());\n",
+        "      uint32_t viewportCount = m_state.gp.state.rs.viewportCount();\n"
+        "\n"
+        "      /* hp: fit an oversized guest viewport and scissor onto the target bound for this draw. */\n"
+        "      VkViewport hpVp[MaxNumViewports];\n"
+        "      VkRect2D   hpSc[MaxNumViewports];\n"
+        "      uint32_t   hpN  = viewportCount < MaxNumViewports ? viewportCount : MaxNumViewports;\n"
+        "      uint32_t   hpTw = 0, hpTh = 0;\n"
         "      if (m_state.om.renderTargets.color[0].view != nullptr) {\n"
         "        VkExtent3D e = m_state.om.renderTargets.color[0].view->imageInfo().extent;\n"
-        "        tw = e.width; th = e.height;\n"
+        "        hpTw = e.width; hpTh = e.height;\n"
+        "      } else if (m_state.om.renderTargets.depthStencil.view != nullptr) {\n"
+        "        VkExtent3D e = m_state.om.renderTargets.depthStencil.view->imageInfo().extent;\n"
+        "        hpTw = e.width; hpTh = e.height;\n"
         "      }\n"
-        "      if (!tw || !th) hp_wsi_target_size(&tw, &th);\n"
-        "      static int hp_cl_n = 0;\n"
-        "      for (uint32_t i = 0; tw && th && i < viewportCount; i++) {\n"
-        "        VkViewport& vp = m_state.vp.viewports[i];\n"
-        "        float vw = vp.width < 0.0f ? -vp.width : vp.width;\n"
-        "        float vh = vp.height < 0.0f ? -vp.height : vp.height;\n"
-        "        if (vw <= float(tw) + 0.5f && vh <= float(th) + 0.5f) continue;\n"
-        "        if (hp_cl_n < 6) { hp_cl_n++;\n"
-        "          Logger::warn(str::format(\"hp: viewport clamped \", int32_t(vw), \"x\", int32_t(vh),\n"
-        "            \" to target \", tw, \"x\", th, \" (hp)\")); }\n"
-        "        vp.x = 0.0f;\n"
-        "        vp.y = vp.height < 0.0f ? float(th) : 0.0f;\n"
-        "        vp.width  = float(tw);\n"
-        "        vp.height = vp.height < 0.0f ? -float(th) : float(th);\n"
-        "        m_state.vp.scissorRects[i].offset = VkOffset2D { 0, 0 };\n"
-        "        m_state.vp.scissorRects[i].extent = VkExtent2D { tw, th };\n"
+        "      static int hpDrawN = 0, hpFitN = 0;\n"
+        "      for (uint32_t i = 0; i < hpN; i++) {\n"
+        "        hpVp[i] = m_state.vp.viewports[i];\n"
+        "        hpSc[i] = m_state.vp.scissorRects[i];\n"
+        "        float vw = hpVp[i].width  < 0.0f ? -hpVp[i].width  : hpVp[i].width;\n"
+        "        float vh = hpVp[i].height < 0.0f ? -hpVp[i].height : hpVp[i].height;\n"
+        "        if (hpDrawN < 10 && i == 0) { hpDrawN++;\n"
+        "          Logger::warn(str::format(\"hp: draw viewport \", int32_t(vw), \"x\", int32_t(vh),\n"
+        "            \" scissor \", hpSc[i].extent.width, \"x\", hpSc[i].extent.height,\n"
+        "            \" target \", hpTw, \"x\", hpTh, \" (hp)\")); }\n"
+        "        if (!hpTw || !hpTh || vw < 1.0f || vh < 1.0f) continue;\n"
+        "        if (vw <= float(hpTw) + 0.5f && vh <= float(hpTh) + 0.5f) continue;\n"
+        "        float sx = float(hpTw) / vw, sy = float(hpTh) / vh;\n"
+        "        hpVp[i].x *= sx; hpVp[i].y *= sy;\n"
+        "        hpVp[i].width  = vw * sx * (hpVp[i].width  < 0.0f ? -1.0f : 1.0f);\n"
+        "        hpVp[i].height = vh * sy * (hpVp[i].height < 0.0f ? -1.0f : 1.0f);\n"
+        "        if (hpSc[i].extent.width && hpSc[i].extent.height) {\n"
+        "          int32_t x0 = int32_t(float(hpSc[i].offset.x) * sx);\n"
+        "          int32_t y0 = int32_t(float(hpSc[i].offset.y) * sy);\n"
+        "          int32_t x1 = int32_t(float(hpSc[i].offset.x + int32_t(hpSc[i].extent.width)) * sx);\n"
+        "          int32_t y1 = int32_t(float(hpSc[i].offset.y + int32_t(hpSc[i].extent.height)) * sy);\n"
+        "          hpSc[i].offset = VkOffset2D { x0, y0 };\n"
+        "          hpSc[i].extent = VkExtent2D { uint32_t(x1 > x0 ? x1 - x0 : 0), uint32_t(y1 > y0 ? y1 - y0 : 0) };\n"
+        "        }\n"
+        "        if (hpFitN < 10) { hpFitN++;\n"
+        "          Logger::warn(str::format(\"hp: viewport fitted \", int32_t(vw), \"x\", int32_t(vh),\n"
+        "            \" to target \", hpTw, \"x\", hpTh, \" (hp)\")); }\n"
         "      }\n"
-        "    }\n"
-        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n")
+        "      m_cmd->cmdSetViewport(0, hpN, hpVp);\n"
+        "      m_cmd->cmdSetScissor (0, hpN, hpSc);\n")
 
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-re2-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
