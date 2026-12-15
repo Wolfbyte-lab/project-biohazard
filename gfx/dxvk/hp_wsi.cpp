@@ -132,12 +132,11 @@ extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
 
 extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
-    /* Fullscreen mode (seed_re7_config sets this): the guest keeps the size it asks for. Clamping
-     * it to the launcher resolution cropped the picture, because the guest lays its frame out for
-     * the mode it chose and the smaller target then clips it. Nothing is clipped this way and the
-     * present blit scales the whole frame to the panel. W64_WINDOW_MODE=windowed brings the clamp
-     * back. */
-    { const char* keep = getenv("W64_KEEP_WINDOWMODE"); if (keep && *keep && atoi(keep)) { return; } }
+    /* The clamp is the launcher resolution, full stop. An earlier experiment skipped it in
+     * fullscreen mode so the guest could keep the 1920x1080 chain it asks for; that made the
+     * resolution setting cosmetic, because the guest then really did render at 1920x1080 no matter
+     * what the launcher said. The crop it was meant to fix is handled by the viewport clamp in
+     * DXVK, which forces the guest's oversized viewport onto the smaller target. */
     std::lock_guard<std::mutex> l(g_mu);
     if (!g_screen_fixed || !w || !h || !*w || !*h) return;
     if (*w > g_screen_w || *h > g_screen_h) {
