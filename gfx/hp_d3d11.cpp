@@ -669,7 +669,7 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
  * leaves the UI and the 3D on a canvas twice the size of the target. Rewrite the guest's own
  * DXGI_SWAP_CHAIN_DESC in its memory instead, so the chain is created at the launcher resolution
  * and the guest's own idea of its display agrees with it. */
-extern "C" void hp_native_fix_sc_desc(uint64_t desc)
+extern "C" __attribute__((visibility("default"), used)) void hp_native_fix_sc_desc(uint64_t desc)
 {
     if (!desc) return;
     uint32_t* d = reinterpret_cast<uint32_t*>(uintptr_t(desc));
