@@ -678,6 +678,39 @@ static void enum_display(CPU *c, int wide)
     fill_devmode(A(2), wide, w, h);
     RET(1);
 }
+/* ChangeDisplaySettings(Ex)W/A: the guest picks a mode from the list the port offers. Until now
+ * this was an unimplemented stub, so the game changed its Screen Resolution setting and nothing
+ * else changed: the reported screen size stayed at the launcher resolution and the swap chain with
+ * it. Make the choice real, clamped to the launcher resolution as the ceiling. */
+void hp_wsi_set_current_size(uint32_t w, uint32_t h);
+
+static void change_display(CPU *c, int wide)
+{
+    screen_init();
+    uint64_t dm = A(0);
+    int ceiling_w = g_sw, ceiling_h = g_sh;
+    { const char *rs = getenv("W64_RENDER_SIZE");
+      int rw = 0, rh = 0;
+      if (rs && sscanf(rs, "%dx%d", &rw, &rh) == 2 && rw > 0 && rh > 0) { ceiling_w = rw; ceiling_h = rh; } }
+    if (!dm) { g_sw = ceiling_w; g_sh = ceiling_h; w64_log("[user32] ChangeDisplaySettings -> default %dx%d", g_sw, g_sh); RET(0); }
+    int w = (int)rd32(dm + (wide ? 172 : 108));
+    int h = (int)rd32(dm + (wide ? 176 : 112));
+    if (w <= 0 || h <= 0) RET(1);
+    if (w > ceiling_w || h > ceiling_h) {
+        int cw = w > ceiling_w ? ceiling_w : w;
+        int ch = h > ceiling_h ? ceiling_h : h;
+        w64_log("[user32] ChangeDisplaySettings %dx%d over the launcher ceiling, using %dx%d", w, h, cw, ch);
+        w = cw; h = ch;
+    }
+    if (w != g_sw || h != g_sh) w64_log("[user32] ChangeDisplaySettings %dx%d -> screen %dx%d", g_sw, g_sh, w, h);
+    g_sw = w; g_sh = h;
+    hp_wsi_set_current_size((uint32_t)w, (uint32_t)h);
+    RET(0);
+}
+static void ChangeDisplaySettingsW_(CPU *c) { change_display(c, 1); }
+static void ChangeDisplaySettingsA_(CPU *c) { change_display(c, 0); }
+static void ChangeDisplaySettingsExW_(CPU *c) { change_display(c, 1); }
+static void ChangeDisplaySettingsExA_(CPU *c) { change_display(c, 0); }
 static void EnumDisplaySettingsW_(CPU *c) { enum_display(c, 1); }
 static void EnumDisplaySettingsA_(CPU *c) { enum_display(c, 0); }
 /* DISPLAY_DEVICEA: cb 0, DeviceName[32] 4, DeviceString[128] 36, StateFlags 164, DeviceID[128] 168, DeviceKey[128] 296 */
@@ -1162,6 +1195,8 @@ static const w64_export_t user32_exports[] = {
     { "USER32.dll", "GetMonitorInfoW", GetMonitorInfoW_ }, { "USER32.dll", "GetMonitorInfoA", GetMonitorInfoA_ },
     { "USER32.dll", "EnumDisplayMonitors", EnumDisplayMonitors_ },
     { "USER32.dll", "EnumDisplaySettingsW", EnumDisplaySettingsW_ }, { "USER32.dll", "EnumDisplaySettingsA", EnumDisplaySettingsA_ },
+    { "USER32.dll", "ChangeDisplaySettingsW", ChangeDisplaySettingsW_ }, { "USER32.dll", "ChangeDisplaySettingsA", ChangeDisplaySettingsA_ },
+    { "USER32.dll", "ChangeDisplaySettingsExW", ChangeDisplaySettingsExW_ }, { "USER32.dll", "ChangeDisplaySettingsExA", ChangeDisplaySettingsExA_ },
     { "USER32.dll", "EnumDisplayDevicesA", EnumDisplayDevicesA_ }, { "USER32.dll", "EnumDisplayDevicesW", EnumDisplayDevicesW_ },
     { "USER32.dll", "IntersectRect", IntersectRect_ }, { "USER32.dll", "MapWindowPoints", MapWindowPoints_ },
     { "USER32.dll", "SetParent", SetParent_ }, { "USER32.dll", "SetWindowPlacement", SetWindowPlacement_ },
