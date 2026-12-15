@@ -2045,6 +2045,20 @@ replace(DSFS,
         "      }\n"
         "    }\n")
 
+# what present actually has: the destination (swap chain image) next to the source (guest back buffer)
+replace("src/d3d11/d3d11_swapchain.cpp",
+        "      m_blitter->presentImage(m_context.ptr(),\n",
+        "      {\n"
+        "        static int hp_pn = 0;\n"
+        "        if (hp_pn < 3) { hp_pn++;\n"
+        "          Logger::warn(str::format(\"Present: dst \", m_imageViews.at(imageIndex)->imageInfo().extent.width, \"x\",\n"
+        "                                   m_imageViews.at(imageIndex)->imageInfo().extent.height,\n"
+        "                                   \" src \", m_swapImageView->imageInfo().extent.width, \"x\",\n"
+        "                                   m_swapImageView->imageInfo().extent.height, \" (hp)\"));\n"
+        "        }\n"
+        "      }\n"
+        "      m_blitter->presentImage(m_context.ptr(),\n")
+
 replace("src/d3d11/d3d11_swapchain.cpp",
         '#include "d3d11_swapchain.h"\n',
         '#include "d3d11_swapchain.h"\n\n'
