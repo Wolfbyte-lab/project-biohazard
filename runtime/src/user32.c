@@ -634,22 +634,31 @@ static void EnumDisplayMonitors_(CPU *c)
  * on Android). A single 16:10 mode made House Party's own resolution list come out empty, and the
  * game then asked for 1x1. Shared with DXGI (gfx/dxvk/hp_wsi.cpp, w64_user32_mode). */
 static const uint16_t g_modes[][2] = {
-    /* phone-sized steps first: the launcher resolution is the CEILING, and these are what the
-     * game's own Screen Resolution selector can drop to underneath it (540, 480, 360). */
+    /* standard desktop modes, offered only after the panel-aspect steps below so that a game which
+     * needs a known mode still finds one */
     { 640, 360 }, { 800, 600 }, { 854, 480 }, { 960, 540 }, { 1024, 576 }, { 1024, 768 },
     { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
     { 1600, 1000 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
+}; { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
 };
 int w64_user32_mode(int i, int *w, int *h)
 {
     screen_init();
-    int n = 0, have_screen = 0;
+    int n = 0;
+    /* Steps that keep the panel's aspect ratio, smallest first, ending at the launcher resolution.
+     * A 16:9 step on a 20:9 panel would be stretched by the present blit, so the honest steps are
+     * scaled from the panel: for a 1280x576 ceiling, 640x288, 854x384, 960x432, 1088x490, 1280x576. */
+    static const int pct[5] = { 50, 66, 75, 85, 100 };
+    for (int k = 0; k < 5; k++) {
+        int ww = (g_sw * pct[k] / 100) & ~3;
+        int hh = (g_sh * pct[k] / 100) & ~3;
+        if (ww < 320 || hh < 180) continue;
+        if (n++ == i) { *w = ww; *h = hh; return 1; }
+    }
     for (size_t k = 0; k < sizeof g_modes / sizeof *g_modes; k++) {
         if (g_modes[k][0] > g_sw || g_modes[k][1] > g_sh) continue;
-        if (g_modes[k][0] == g_sw && g_modes[k][1] == g_sh) have_screen = 1;
         if (n++ == i) { *w = g_modes[k][0]; *h = g_modes[k][1]; return 1; }
     }
-    if (!have_screen && n == i) { *w = g_sw; *h = g_sh; return 1; }
     return 0;
 }
 static void fill_devmode(uint64_t d, int wide, int w, int h)
