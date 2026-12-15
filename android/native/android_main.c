@@ -567,12 +567,17 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         have_sig[n] = 0;
         fclose(mf);
     }
-    if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
-
     int res_idx = 0, dm_n = 0;
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
         dm_n = i + 1;
+    }
+    if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) {
+        /* Say so either way: whether the config was rewritten is the first thing the log has to
+         * answer, and silence made that unreadable. */
+        w64_log("[android] re7_config.ini kept as written (%dx%d, display mode %d of %d)",
+                sw, sh, res_idx, dm_n);
+        return;
     }
 
     const char *tex = low_ram ? "STANDARD" : "HIGH";
