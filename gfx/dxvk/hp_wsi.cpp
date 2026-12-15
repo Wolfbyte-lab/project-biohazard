@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <condition_variable>
@@ -39,6 +40,7 @@ void w64_log(const char* fmt, ...);
 namespace {
 std::mutex g_mu;
 uint32_t g_screen_w = 1280, g_screen_h = 720, g_screen_hz = 60;
+uint32_t g_surf_w = 0, g_surf_h = 0;   /* the Android surface/swap chain size */
 uint32_t g_buf_w = 0, g_buf_h = 0;
 HWND g_handle = nullptr;
 uintptr_t g_generation = 0x1000;
@@ -76,7 +78,17 @@ int hp_wsi_has_window(void) { std::lock_guard<std::mutex> l(g_mu); return g_wind
 void hp_wsi_set_screen(uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> l(g_mu);
     g_screen_w = w; g_screen_h = h; g_screen_fixed = true;
-    if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0);
+    /* The surface is the view size the activity reports, not the render size: a
+     * fixed-size surface is composited 1:1 at the view origin, which is why a 1280x576
+     * surface showed up as a quarter-screen picture. The swap chain follows the surface
+     * and the present blit scales the guest back buffer up to it. */
+    if (!g_surf_w || !g_surf_h) {
+        g_surf_w = w; g_surf_h = h;
+        const char *ss = getenv("W64_SURFACE_SIZE");
+        if (ss && *ss) { unsigned a = 0, b = 0; if (sscanf(ss, "%ux%u", &a, &b) == 2 && a >= 320 && b >= 240) { g_surf_w = a; g_surf_h = b; } }
+        w64_log("[wsi] surface %ux%u, render %ux%u (hp)", g_surf_w, g_surf_h, w, h);
+    }
+    if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)g_surf_w, (int32_t)g_surf_h, 0);
 }
 void hp_wsi_set_hz(uint32_t hz) {
     std::lock_guard<std::mutex> l(g_mu);
@@ -109,7 +121,7 @@ extern "C" void hp_wsi_pin_surface(void) {
     if (!g_screen_fixed || !g_window) return;
     if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0) == 0) {
         g_buf_w = g_screen_w; g_buf_h = g_screen_h;
-        if (!logged++) w64_log("[wsi] surface pinned to %ux%u for the swap chain (hp)", g_screen_w, g_screen_h);
+        if (!logged++) w64_log("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u) (hp)", pw, ph, g_screen_w, g_screen_h);
     }
 #endif
 }
@@ -120,7 +132,7 @@ void* hp_wsi_set_window(ANativeWindow* window) {
         if (window == g_window) return g_handle;
         if (window) {
             ANativeWindow_acquire(window);
-            if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
+            if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)(g_surf_w ? g_surf_w : g_screen_w), (int32_t)(g_surf_h ? g_surf_h : g_screen_h), 0);
             else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
         }
         if (g_window) ANativeWindow_release(g_window);
@@ -276,13 +288,9 @@ void resizeWindow(HWND window, DxvkWindowState*, uint32_t w, uint32_t h) {
      * switch asks for the mode size, and following it costs those pixels twice:
      * once in the guest's output and again in the compositor's scale up to the
      * panel. Never grow the surface past the size the app chose. */
-    if (g_screen_fixed && (w > g_screen_w || h > g_screen_h)) {
-        uint32_t cw = w > g_screen_w ? g_screen_w : w;
-        uint32_t ch = h > g_screen_h ? g_screen_h : h;
-        std::fprintf(stderr, "[wsi] surface resize %ux%u capped to %ux%u (hp)\n", w, h, cw, ch);
-        w = cw; h = ch;
-    }
-    if (g_window && window && ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0) == 0) { g_buf_w = w; g_buf_h = h; }
+    (void)w; (void)h;
+    uint32_t pw = g_surf_w ? g_surf_w : g_screen_w, ph = g_surf_h ? g_surf_h : g_screen_h;
+    if (g_window && window && ANativeWindow_setBuffersGeometry(g_window, (int32_t)pw, (int32_t)ph, 0) == 0) { g_buf_w = pw; g_buf_h = ph; }
 #else
     (void)window; (void)w; (void)h;
 #endif
