@@ -804,6 +804,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (!preset || !*preset) preset = "balanced";
     w64_user32_set_screen(g_sw, g_sh);
     hp_wsi_set_screen((uint32_t)g_sw, (uint32_t)g_sh);
+    /* The surface (and therefore the swap chain) is the view size from W64_SURFACE_SIZE;
+     * the guest renders at g_sw x g_sh and the present blit scales up. hp_wsi.cpp reads
+     * that variable itself, so nothing else has to plumb it. */
+    w64_log("[android] render %dx%d, surface %s", g_sw, g_sh,
+            getenv("W64_SURFACE_SIZE") && *getenv("W64_SURFACE_SIZE") ? getenv("W64_SURFACE_SIZE") : "same");
     /* Report 48 Hz to DXGI/User32 when 48 FPS cap is selected so RE Engine's internal
      * QPC frame scheduler does not snap 20.83 ms frames down to 30.0 fps on a 60 Hz grid. */
     int disp_hz = (fps_cap == 48) ? 48 : 60;
