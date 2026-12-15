@@ -31,7 +31,7 @@ void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void* hp_wsi_set_window(void* window);
 int hp_wsi_has_window(void);
 void hp_wsi_set_screen(uint32_t w, uint32_t h);
-void hp_wsi_render_size(uint32_t* w, uint32_t* h);
+extern "C" __attribute__((weak)) void hp_wsi_render_size(uint32_t* w, uint32_t* h);
 void hp_wsi_set_hz(uint32_t hz);
 void hp_wsi_pause(int paused, int wait_ms);
 void* hp_wsi_host_open(uint32_t w, uint32_t h);
@@ -676,6 +676,7 @@ extern "C" __attribute__((visibility("default"), used)) void hp_native_fix_sc_de
     uint32_t w = d[0], h = d[1];
     if (!w || !h) return;
     uint32_t rw = 0, rh = 0;
+    if (!hp_wsi_render_size) return; /* dxvk 2.6.9 target has no wsi helper */
     hp_wsi_render_size(&rw, &rh);
     if (!rw || !rh) return;
     uint32_t cw = w > rw ? rw : w, ch = h > rh ? rh : h;
