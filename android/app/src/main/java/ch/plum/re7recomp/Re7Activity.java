@@ -314,10 +314,11 @@ public class Re7Activity extends SDLActivity {
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
             mDispW = dispW; mDispH = dispH;
-            /* hp: the surface is the RENDER size and the view stays MATCH_PARENT, so the compositor
-             * scales the small buffer up to the panel (the configuration that showed a full picture
-             * in the build he played) while the guest still draws at sw x sh. */
-            mSurface.getHolder().setFixedSize(sw, sh);
+            /* hp: the surface and the swap chain are the PANEL size; the guest draws into the
+             * clamped sw x sh back buffer and the present blit stretches it to the panel. A small
+             * surface does not get scaled up by the compositor on this device, so the buffer has
+             * to be the panel. */
+            mSurface.getHolder().setFixedSize(viewW, viewH);
             /* hp: the view stays MATCH_PARENT and the buffer is the render size; these lines say
              * what the compositor really has, so the placement is read from numbers, not guessed. */
             final int fDispW = dispW, fDispH = dispH;
@@ -331,10 +332,10 @@ public class Re7Activity extends SDLActivity {
                     @Override public void run() { logSurfaceInfo("t+3s", fDispW, fDispH); }
                 }, 3000);
             } catch (Throwable t0) { nativeLog("surface log setup failed: " + t0); }
-            nativeLog("sizes: render " + sw + "x" + sh + " surface " + sw + "x" + sh
+            nativeLog("sizes: render " + sw + "x" + sh + " surface " + viewW + "x" + viewH
                     + " view MATCH_PARENT of " + viewW + "x" + viewH + " display " + dispW + "x" + dispH);
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
-            nativeSetenv("W64_SURFACE_SIZE", sw + "x" + sh);
+            nativeSetenv("W64_SURFACE_SIZE", viewW + "x" + viewH);
         }
     }
 
@@ -360,22 +361,6 @@ public class Re7Activity extends SDLActivity {
     }
 
     private int mDispW = 0, mDispH = 0;
-
-    @Override public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus || mSurface == null || mDispW == 0) return;
-        /* Something can resize the view after onCreate; put it back and say so. */
-        try {
-            if (mSurface.getWidth() != mDispW || mSurface.getHeight() != mDispH) {
-                nativeLog("surface re-apply: view was " + mSurface.getWidth() + "x" + mSurface.getHeight()
-                        + ", forcing MATCH_PARENT of " + mDispW + "x" + mDispH);
-                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                mSurface.requestLayout();
-            }
-        } catch (Throwable t) { nativeLog("surface re-apply failed: " + t); }
-        logSurfaceInfo("focus", mDispW, mDispH);
-    }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int kc = event.getKeyCode();
@@ -403,6 +388,18 @@ public class Re7Activity extends SDLActivity {
                 mSurface.post(() -> padView.ensureMouseCapture());
             }
         }
+        /* hp: something can resize the view after onCreate; put it back and say so. */
+        if (!hasFocus || mSurface == null || mDispW == 0) return;
+        try {
+            if (mSurface.getWidth() != mDispW || mSurface.getHeight() != mDispH) {
+                nativeLog("surface re-apply: view was " + mSurface.getWidth() + "x" + mSurface.getHeight()
+                        + ", forcing MATCH_PARENT of " + mDispW + "x" + mDispH);
+                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                mSurface.requestLayout();
+            }
+        } catch (Throwable t) { nativeLog("surface re-apply failed: " + t); }
+        logSurfaceInfo("focus", mDispW, mDispH);
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
