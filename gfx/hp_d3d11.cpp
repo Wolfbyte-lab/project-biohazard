@@ -669,6 +669,12 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
  * leaves the UI and the 3D on a canvas twice the size of the target. Rewrite the guest's own
  * DXGI_SWAP_CHAIN_DESC in its memory instead, so the chain is created at the launcher resolution
  * and the guest's own idea of its display agrees with it. */
+/* Set once the guest's swap chain desc has been rewritten to the launcher size. gfx/dxvk/hp_wsi.cpp
+ * uses it to allow clamping the guest's render target to that size: the window stays panel-sized
+ * for the compositor, the target and the draw viewport become the render size, and the port's blit
+ * scales the finished frame up to the panel. */
+extern "C" int hp_sc_rewritten = 0;
+
 extern "C" __attribute__((visibility("default"), used)) void hp_native_fix_sc_desc(uint64_t desc)
 {
     if (!desc) return;
@@ -683,6 +689,7 @@ extern "C" __attribute__((visibility("default"), used)) void hp_native_fix_sc_de
     if (cw == w && ch == h) return;
     d[0] = cw;
     d[1] = ch;
+    hp_sc_rewritten = 1;
     w64_log("[dxgi] CreateSwapChain desc %ux%u rewritten to %ux%u (hp)", w, h, cw, ch);
 }
 
