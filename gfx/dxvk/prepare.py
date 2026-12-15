@@ -2159,6 +2159,41 @@ replace("src/dxvk/dxvk_context.cpp",
         "    }\n"
         "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n")
 
+# ---- force an oversized guest viewport and scissor onto the render target ----
+# The guest lays its frame out for the 1920x1080 swap chain it asked for while the target is the
+# clamped 1280x576, so its centre lands at the bottom-right of the crop. Setting the viewport and
+# scissor to the target draws the whole frame into it. The render target may not be bound yet when
+# the guest sets its viewport, so the port's own render size is the fallback.
+replace("src/dxvk/dxvk_context.cpp",
+        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
+        "    /* hp: clamp an oversized viewport and scissor onto the render target. */\n"
+        "    {\n"
+        "      extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);\n"
+        "      uint32_t tw = 0, th = 0;\n"
+        "      if (m_state.om.renderTargets.color[0].view != nullptr) {\n"
+        "        VkExtent3D e = m_state.om.renderTargets.color[0].view->imageInfo().extent;\n"
+        "        tw = e.width; th = e.height;\n"
+        "      }\n"
+        "      if (!tw || !th) hp_wsi_target_size(&tw, &th);\n"
+        "      static int hp_cl_n = 0;\n"
+        "      for (uint32_t i = 0; tw && th && i < viewportCount; i++) {\n"
+        "        VkViewport& vp = m_state.vp.viewports[i];\n"
+        "        float vw = vp.width < 0.0f ? -vp.width : vp.width;\n"
+        "        float vh = vp.height < 0.0f ? -vp.height : vp.height;\n"
+        "        if (vw <= float(tw) + 0.5f && vh <= float(th) + 0.5f) continue;\n"
+        "        if (hp_cl_n < 6) { hp_cl_n++;\n"
+        "          Logger::warn(str::format(\"hp: viewport clamped \", int32_t(vw), \"x\", int32_t(vh),\n"
+        "            \" to target \", tw, \"x\", th, \" (hp)\")); }\n"
+        "        vp.x = 0.0f;\n"
+        "        vp.y = vp.height < 0.0f ? float(th) : 0.0f;\n"
+        "        vp.width  = float(tw);\n"
+        "        vp.height = vp.height < 0.0f ? -float(th) : float(th);\n"
+        "        m_state.vp.scissorRects[i].offset = VkOffset2D { 0, 0 };\n"
+        "        m_state.vp.scissorRects[i].extent = VkExtent2D { tw, th };\n"
+        "      }\n"
+        "    }\n"
+        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n")
+
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-re2-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
 (args.output / "PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n")
