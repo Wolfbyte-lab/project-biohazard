@@ -2078,6 +2078,44 @@ replace("src/d3d11/d3d11_swapchain.cpp",
         "    }\n"
         "    CreateFrameLatencyEvent();\n")
 
+# ---- the guest lays its frame out for the mode it asked for, the target is the clamped size ----
+# DXVK passes the guest viewport to Vulkan unchanged and the render target clips it, which is the
+# cropped picture (a 1280x720 frame into a 1280x576 back buffer loses its bottom fifth). Scale the
+# viewport and the scissor to the target instead, so the whole frame is drawn into it.
+replace("src/dxvk/dxvk_context.cpp",
+        "    for (uint32_t i = 0; i < viewportCount; i++) {\n"
+        "      m_state.vp.viewports[i]    = viewports[i];\n"
+        "      m_state.vp.scissorRects[i] = scissorRects[i];\n",
+        "    for (uint32_t i = 0; i < viewportCount; i++) {\n"
+        "      m_state.vp.viewports[i]    = viewports[i];\n"
+        "      m_state.vp.scissorRects[i] = scissorRects[i];\n"
+        "\n"
+        "      /* hp: scale a viewport that is larger than the bound render target instead of letting\n"
+        "       * the target clip it (the clamped swap chain back buffer). */\n"
+        "      if (m_state.rt.colorAttachments[0].view != nullptr\n"
+        "       && m_state.vp.scissorRects[i].extent.width && m_state.vp.scissorRects[i].extent.height) {\n"
+        "        VkExtent3D rte = m_state.rt.colorAttachments[0].view->imageInfo().extent;\n"
+        "        float vw = m_state.vp.viewports[i].width, vh = m_state.vp.viewports[i].height;\n"
+        "        if (rte.width && rte.height && vw > 0.0f && vh > 0.0f\n"
+        "         && (vw > float(rte.width) + 0.5f || vh > float(rte.height) + 0.5f)) {\n"
+        "          float sx = float(rte.width) / vw, sy = float(rte.height) / vh;\n"
+        "          m_state.vp.viewports[i].x *= sx;\n"
+        "          m_state.vp.viewports[i].y *= sy;\n"
+        "          m_state.vp.viewports[i].width  = vw * sx;\n"
+        "          m_state.vp.viewports[i].height = vh * sy;\n"
+        "          VkRect2D& sc = m_state.vp.scissorRects[i];\n"
+        "          int32_t x0 = int32_t(float(sc.offset.x) * sx);\n"
+        "          int32_t y0 = int32_t(float(sc.offset.y) * sy);\n"
+        "          int32_t x1 = int32_t(float(sc.offset.x + int32_t(sc.extent.width)) * sx);\n"
+        "          int32_t y1 = int32_t(float(sc.offset.y + int32_t(sc.extent.height)) * sy);\n"
+        "          sc.offset = VkOffset2D { x0, y0 };\n"
+        "          sc.extent = VkExtent2D { uint32_t(x1 > x0 ? x1 - x0 : 0), uint32_t(y1 > y0 ? y1 - y0 : 0) };\n"
+        "          static int hp_vp_n = 0;\n"
+        "          if (hp_vp_n < 4) { hp_vp_n++; Logger::warn(str::format(\"hp: viewport \", vw, \"x\", vh,\n"
+        "            \" scaled to render target \", rte.width, \"x\", rte.height, \" (hp)\")); }\n"
+        "        }\n"
+        "      }\n")
+
 # the swap chain and the surface follow the same size
 replace("src/vulkan/vulkan_presenter.cpp",
         "namespace dxvk::vk {",
