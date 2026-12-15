@@ -16,6 +16,9 @@
 #include "w64.h"
 
 extern void hp_native_fix_sc_desc(uint64_t desc) __attribute__((weak));
+/* RTLD_LOCAL means the weak reference above never binds to the dxvk library, so the hook is
+ * fetched from the handle we just opened. This is the only way it reaches the chain creation. */
+static void (*g_fix_sc_desc)(uint64_t);
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -135,6 +138,8 @@ int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
         w64_log("[dxvk-loader] FATAL: no DXVK backend available (%s)", dlerror());
         return -1;
     }
+    g_fix_sc_desc = (void (*)(uint64_t))dlsym(g_dxvk_dl, "hp_native_fix_sc_desc");
+    w64_log("[dxvk-loader] swap-chain desc hook %s", g_fix_sc_desc ? "resolved" : "NOT FOUND");
     hp_dxvk_get_backend_fn get_fn = (hp_dxvk_get_backend_fn)dlsym(g_dxvk_dl, "hp_dxvk_get_backend");
     if (!get_fn || !(g_dxvk = get_fn())) {
         w64_log("[dxvk-loader] FATAL: hp_dxvk_get_backend missing");
@@ -405,12 +410,15 @@ void w64_native_call(CPU *c, uint64_t fn)
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
     case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
-        if (hp_native_fix_sc_desc) hp_native_fix_sc_desc(A(2));
+        if (!g_fix_sc_desc && g_dxvk_dl) g_fix_sc_desc = (void (*)(uint64_t))dlsym(g_dxvk_dl, "hp_native_fix_sc_desc");
+        if (g_fix_sc_desc) g_fix_sc_desc(A(2)); else if (hp_native_fix_sc_desc) hp_native_fix_sc_desc(A(2));
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
                 rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
                 (unsigned long long)rd64(A(2) + 48));
         goto generic;
     case NK_CREATE_SC_HWND:     /* (this, device, hwnd, DXGI_SWAP_CHAIN_DESC1*, fullscreen desc*, output, out) */
+        if (!g_fix_sc_desc && g_dxvk_dl) g_fix_sc_desc = (void (*)(uint64_t))dlsym(g_dxvk_dl, "hp_native_fix_sc_desc");
+        if (g_fix_sc_desc) g_fix_sc_desc(A(3));
         w64_log("[dxgi] CreateSwapChainForHwnd %#llx: %ux%u fmt %u, %u buffers, scaling %u, effect %u, flags %#x, fullscreen desc %s windowed %u",
                 (unsigned long long)A(2), rd32(A(3)), rd32(A(3) + 4), rd32(A(3) + 8), rd32(A(3) + 24), rd32(A(3) + 28),
                 rd32(A(3) + 32), rd32(A(3) + 40), A(4) ? "yes" : "no", A(4) ? rd32(A(4) + 16) : 1);
