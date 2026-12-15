@@ -642,25 +642,54 @@ static const uint16_t g_modes[][2] = {
     { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
     { 1600, 1000 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
 };
-int w64_user32_mode(int i, int *w, int *h)
+/* One canonical mode list, in one order, shared by everything that enumerates displays:
+ * EnumDisplaySettings, DXGI's output mode list, and the [Render/Display] table the port writes into
+ * re7_config.ini. RE Engine stores the mode it picked as an index (FullScreenDisplayMode) and
+ * resolves that index against that table, so an index has to mean the same mode in all three
+ * places or the game falls back to its own default. Ascending by width then height, no duplicates.
+ * The steps that keep the panel's aspect ratio come first in the build (a 16:9 step on a 20:9 panel
+ * would be stretched by the present blit), then the standard modes that fit under the ceiling. */
+static int g_ml_w[64], g_ml_h[64], g_ml_n, g_ml_sw, g_ml_sh;
+static void mode_list_build(void)
 {
-    screen_init();
+    if (g_ml_n > 0 && g_ml_sw == g_sw && g_ml_sh == g_sh) return;
     int n = 0;
-    /* Steps that keep the panel's aspect ratio, smallest first, ending at the launcher resolution.
-     * A 16:9 step on a 20:9 panel would be stretched by the present blit, so the honest steps are
-     * scaled from the panel: for a 1280x576 ceiling, 640x288, 854x384, 960x432, 1088x490, 1280x576. */
     static const int pct[5] = { 50, 66, 75, 85, 100 };
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 5 && n < 64; k++) {
         int ww = (g_sw * pct[k] / 100) & ~3;
         int hh = (g_sh * pct[k] / 100) & ~3;
         if (ww < 320 || hh < 180) continue;
-        if (n++ == i) { *w = ww; *h = hh; return 1; }
+        g_ml_w[n] = ww; g_ml_h[n] = hh; n++;
     }
-    for (size_t k = 0; k < sizeof g_modes / sizeof *g_modes; k++) {
+    for (size_t k = 0; k < sizeof g_modes / sizeof *g_modes && n < 64; k++) {
         if (g_modes[k][0] > g_sw || g_modes[k][1] > g_sh) continue;
-        if (n++ == i) { *w = g_modes[k][0]; *h = g_modes[k][1]; return 1; }
+        g_ml_w[n] = g_modes[k][0]; g_ml_h[n] = g_modes[k][1]; n++;
     }
-    return 0;
+    for (int a = 0; a < n; a++) {
+        for (int b = a + 1; b < n; b++) {
+            if (g_ml_w[b] < g_ml_w[a] || (g_ml_w[b] == g_ml_w[a] && g_ml_h[b] < g_ml_h[a])) {
+                int t = g_ml_w[a]; g_ml_w[a] = g_ml_w[b]; g_ml_w[b] = t;
+                t = g_ml_h[a]; g_ml_h[a] = g_ml_h[b]; g_ml_h[b] = t;
+            }
+        }
+    }
+    for (int a = 1; a < n; ) {
+        if (g_ml_w[a] == g_ml_w[a - 1] && g_ml_h[a] == g_ml_h[a - 1]) {
+            for (int b = a; b + 1 < n; b++) { g_ml_w[b] = g_ml_w[b + 1]; g_ml_h[b] = g_ml_h[b + 1]; }
+            n--;
+        } else a++;
+    }
+    g_ml_n = n; g_ml_sw = g_sw; g_ml_sh = g_sh;
+}
+int w64_user32_mode_count(void) { screen_init(); mode_list_build(); return g_ml_n; }
+int w64_user32_mode(int i, int *w, int *h)
+{
+    screen_init();
+    mode_list_build();
+    if (i < 0 || i >= g_ml_n) return 0;
+    if (w) *w = g_ml_w[i];
+    if (h) *h = g_ml_h[i];
+    return 1;
 }
 static void fill_devmode(uint64_t d, int wide, int w, int h)
 {
