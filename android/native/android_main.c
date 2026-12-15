@@ -4,6 +4,12 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#if __has_include("hp_build_sha.h")
+#include "hp_build_sha.h"
+#endif
+#ifndef HP_BUILD_SHA
+#define HP_BUILD_SHA "dev"
+#endif
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -115,6 +121,7 @@ static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
+    w64_log("[build] hp commit %s", HP_BUILD_SHA);
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
     g_rc = w64_run_entry();
     w64_log("[android] game returned %d", g_rc);
