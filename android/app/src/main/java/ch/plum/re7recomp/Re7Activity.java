@@ -312,8 +312,13 @@ public class Re7Activity extends SDLActivity {
                 else if (sw == 800) sh = 600;
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
-            mSurface.getHolder().setFixedSize(sw, sh);
+            /* The surface is the view, not the render size. A fixed-size surface is placed
+             * 1:1 at the view origin instead of being scaled up, which is why a 1280x576
+             * surface showed as a quarter-screen picture. The game renders at sw x sh and
+             * the blit into the surface does the upscale. */
+            mSurface.getHolder().setFixedSize(viewW, viewH);
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
+            nativeSetenv("W64_SURFACE_SIZE", viewW + "x" + viewH);
         }
     }
 
