@@ -71,6 +71,8 @@ jobs:
           mkdir -p third_party/stb
           [ -s third_party/stb/stb_vorbis.c ] || curl -fsSL -o third_party/stb/stb_vorbis.c https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c
           if [ ! -d third_party/dxvk-gplall/.git ]; then git clone -q --depth 1 --branch GPLALL-master-2.6.9 --recurse-submodules --shallow-submodules https://github.com/Digger1955/dxvk-gplall.git third_party/dxvk-gplall; fi
+          printf '#define HP_BUILD_SHA "%s"\n' "$(git rev-parse --short=8 HEAD)" > android/native/hp_build_sha.h
+          cat android/native/hp_build_sha.h
           if [ "${{ inputs.aot }}" = "true" ]; then
             JOBS=4 ./build.sh --aot work/game/re7.exe --caps 0 --tso 3 --jobs 4
           else
