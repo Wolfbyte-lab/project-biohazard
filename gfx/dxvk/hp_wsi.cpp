@@ -119,8 +119,10 @@ extern "C" void hp_wsi_pin_surface(void) {
     std::lock_guard<std::mutex> l(g_mu);
     static int logged = 0;
     if (!g_screen_fixed || !g_window) return;
-    if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0) == 0) {
-        g_buf_w = g_screen_w; g_buf_h = g_screen_h;
+    uint32_t pw = g_surf_w ? g_surf_w : g_screen_w;
+    uint32_t ph = g_surf_h ? g_surf_h : g_screen_h;
+    if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)pw, (int32_t)ph, 0) == 0) {
+        g_buf_w = pw; g_buf_h = ph;
         if (!logged++) w64_log("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u) (hp)", pw, ph, g_screen_w, g_screen_h);
     }
 #endif
