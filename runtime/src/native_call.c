@@ -14,6 +14,8 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+
+extern void hp_native_fix_sc_desc(uint64_t desc) __attribute__((weak));
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -403,6 +405,7 @@ void w64_native_call(CPU *c, uint64_t fn)
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
     case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
+        if (hp_native_fix_sc_desc) hp_native_fix_sc_desc(A(2));
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
                 rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
                 (unsigned long long)rd64(A(2) + 48));
