@@ -33,9 +33,6 @@
 #include "src/wsi/wsi_monitor.h"
 #include "src/dxvk/dxvk_platform_exts.h"
 
-/* the port's log sink (gfx/hp_d3d11.cpp), so clamp notices land in the runtime log */
-void w64_log(const char* fmt, ...);
-
 namespace {
 std::mutex g_mu;
 uint32_t g_screen_w = 1280, g_screen_h = 720, g_screen_hz = 60;
@@ -83,24 +80,6 @@ void hp_wsi_set_hz(uint32_t hz) {
     if (hz >= 24 && hz <= 240) g_screen_hz = hz;
 }
 
-/* The launcher's resolution is the ceiling for the guest's back buffer, not only for
- * the surface: RE7 re-applies 1920x1080 every time it touches a display mode, and
- * shading four times the pixels the user chose is what makes full screen and the
- * movies crawl. Called from DXGI's swap-chain creation and ResizeBuffers. */
-extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
-#ifdef __ANDROID__
-    std::lock_guard<std::mutex> l(g_mu);
-    if (!g_screen_fixed || !w || !h || !*w || !*h) return;
-    if (*w > g_screen_w || *h > g_screen_h) {
-        uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
-        uint32_t ch = *h > g_screen_h ? g_screen_h : *h;
-        w64_log("[wsi] backbuffer %ux%u clamped to %ux%u (hp)", *w, *h, cw, ch);
-        *w = cw; *h = ch;
-    }
-#else
-    (void)w; (void)h;
-#endif
-}
 void* hp_wsi_set_window(ANativeWindow* window) {
     {
         std::lock_guard<std::mutex> l(g_mu);
