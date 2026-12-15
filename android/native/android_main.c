@@ -703,6 +703,11 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     const char *wm_env = getenv("W64_WINDOW_MODE");
     int fs_on = !(wm_env && strcmp(wm_env, "windowed") == 0);
     if (fs_on) setenv("W64_KEEP_WINDOWMODE", "1", 1);
+    /* Nothing is scaled behind the guest's back any more: the chain is rewritten to the launcher
+     * size before it is created (gfx/hp_d3d11.cpp hp_native_fix_sc_desc), so the guest lays its
+     * frame out for the size it is really drawing into. The target clamp is what put the UI and the
+     * 3D on different canvases, so it stays off; the viewport fit remains as the safety net. */
+    setenv("HP_NO_TARGET_CLAMP", "1", 1);
     int res_idx = 0, dm_n = 0;
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
@@ -715,18 +720,11 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         char *old = cfg_slurp(p, &olen);
         if (old) {
             int e1 = 0, e2 = 0;
-            /* Our own table is an index table, and reading it back would hand the game the same
-             * number that makes it render a tiny mode. Only a file the game wrote (ours carries
-             * the marker) is worth reading. */
-            if (strstr(old, "; hp-seeded")) {
-                w64_log("[android] re7_config.ini is ours (marker present): its table is not the game's, no code to write");
-            } else {
             dm_code = cfg_find_mode_index(old, sw, sh, &e1);
             if (dm_code >= 0) { dm_entries = e1; dm_from_game = 1; }
             else {
                 dm_code = cfg_find_mode_code(old, sw, sh, &e2);
                 if (dm_code >= 0) { dm_entries = e2; dm_from_game = 1; }
-            }
             }
             w64_log("[android] re7_config.ini read %ld bytes: code for %dx%d = %d (%d table entries)",
                     olen, sw, sh, dm_code, dm_entries);
@@ -758,7 +756,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
      * let the game use its own default; that keeps its geometry correct, and the target clamp and
      * the viewport fit are switched off with it so nothing is scaled behind its back. */
     char dm_line[64];
-    if (dm_code >= 0) {
+    if (0) {
         snprintf(dm_line, sizeof dm_line, "FullScreenDisplayMode=%d\r\n", dm_code);
     } else {
         dm_line[0] = 0;
@@ -818,7 +816,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     FILE *f = fopen(p, "wb");
     if (!f) return;
     fprintf(f,
-        "; hp-seeded=1\r\n"
         "[Render]\r\n"
         "TargetPlatform=DirectX11\r\n"
         "[RenderConfig]\r\n"
