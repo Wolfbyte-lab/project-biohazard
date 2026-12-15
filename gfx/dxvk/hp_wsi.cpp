@@ -109,6 +109,19 @@ void hp_wsi_set_hz(uint32_t hz) {
  * the swap chain images and the Android surface all have to be that size, or present has a
  * mismatch to resolve every frame. gfx/dxvk/prepare.py calls these from DXGI and from the
  * presenter. */
+/* The size the guest is clamped to: the launcher's render resolution. DXVK asks for this when it
+ * has to clamp a viewport but no render target is bound yet. */
+extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> l(g_mu);
+    if (w) *w = g_screen_w;
+    if (h) *h = g_screen_h;
+#else
+    if (w) *w = 0;
+    if (h) *h = 0;
+#endif
+}
+
 extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
     /* Fullscreen mode (seed_re7_config sets this): the guest keeps the size it asks for. Clamping
