@@ -2140,6 +2140,25 @@ replace("src/vulkan/vulkan_presenter.cpp",
         "     * swap chain images come out at the same size as the guest back buffer. */\n"
         "    hp_wsi_pin_surface();\n")
 
+# ---- report the guest viewport / scissor / render target, from numbers ----
+replace("src/dxvk/dxvk_context.cpp",
+        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n",
+        "    /* hp: the picture geometry, from numbers. */\n"
+        "    {\n"
+        "      static int hp_n = 0;\n"
+        "      if (hp_n < 6 && viewportCount) {\n"
+        "        hp_n++;\n"
+        "        VkExtent3D te = m_state.om.renderTargets.color[0].view != nullptr\n"
+        "          ? m_state.om.renderTargets.color[0].view->imageInfo().extent : VkExtent3D { 0, 0, 0 };\n"
+        "        Logger::warn(str::format(\"hp: viewport \", int32_t(m_state.vp.viewports[0].x), \",\",\n"
+        "          int32_t(m_state.vp.viewports[0].y), \" \", int32_t(m_state.vp.viewports[0].width), \"x\",\n"
+        "          int32_t(m_state.vp.viewports[0].height), \" scissor \", m_state.vp.scissorRects[0].offset.x, \",\",\n"
+        "          m_state.vp.scissorRects[0].offset.y, \" \", m_state.vp.scissorRects[0].extent.width, \"x\",\n"
+        "          m_state.vp.scissorRects[0].extent.height, \" target \", te.width, \"x\", te.height, \" (hp)\"));\n"
+        "      }\n"
+        "    }\n"
+        "    m_flags.set(DxvkContextFlag::GpDirtyViewport);\n")
+
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-re2-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
 (args.output / "PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n")
