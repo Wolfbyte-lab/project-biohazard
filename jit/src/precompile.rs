@@ -272,6 +272,7 @@ impl Run {
             self.skip_cached.load(Ordering::Relaxed),
             self.decode_err.load(Ordering::Relaxed),
             self.compile_err.load(Ordering::Relaxed),
+            self.cache_failed.load(Ordering::Relaxed),
             self.published_bytes.load(Ordering::Relaxed),
             self.cpu_ms.load(Ordering::Relaxed),
             self.publish_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
