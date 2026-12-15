@@ -128,7 +128,16 @@ static void noteCustomDriverFailure(const char* dir, const std::string& reason) 
     if (f) { std::fputs(reason.c_str(), f); std::fclose(f); }
 }
 
-static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr) {
+/* Preflight (2026-12-15, Mali fallback): besides enumerating an adapter, report the
+ * device API version and whether VK_EXT_graphics_pipeline_library exists. DXVK 2.6.9
+ * creates the logical device itself; if GPL is requested (dxvk.conf) on a driver
+ * without the extension, device creation can fail/abort inside DXVK, outside our
+ * control. The loader runs BEFORE dxvk.conf is written, so it can gate GPL off via
+ * RE2_VK_NO_GPL and let DXVK fall back to regular pipeline compilation instead.
+ * Missing extension is logged, never fatal here. */
+static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr,
+                                        uint32_t* outApiVersion = nullptr,
+                                        bool* outHasGpl = nullptr) {
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipaRaw);
     if (!gipa) return false;
     auto createInst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -146,13 +155,31 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
     auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
     uint32_t count = 0;
     bool ok = enumDevs && enumDevs(inst, &count, nullptr) == VK_SUCCESS && count > 0;
-    if (ok && outName && getProps) {
+    if (ok && getProps) {
         VkPhysicalDevice dev = VK_NULL_HANDLE;
         uint32_t one = 1;
         if (enumDevs(inst, &one, &dev) == VK_SUCCESS && dev != VK_NULL_HANDLE) {
             VkPhysicalDeviceProperties props{};
             getProps(dev, &props);
-            *outName = props.deviceName;
+            if (outName) *outName = props.deviceName;
+            if (outApiVersion) *outApiVersion = props.apiVersion;
+            if (outHasGpl) {
+                *outHasGpl = false;
+                auto enumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+                    gipa(inst, "vkEnumerateDeviceExtensionProperties"));
+                uint32_t extCount = 0;
+                if (enumExt && enumExt(dev, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+                    VkExtensionProperties* list = new VkExtensionProperties[extCount];
+                    if (enumExt(dev, nullptr, &extCount, list) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < extCount; ++i) {
+                            if (std::strcmp(list[i].extensionName,
+                                            "VK_EXT_graphics_pipeline_library") == 0)
+                                *outHasGpl = true;
+                        }
+                    }
+                    delete[] list;
+                }
+            }
         }
     }
     if (destroyInst) destroyInst(inst, nullptr);
@@ -205,6 +232,147 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiV
     }
     dlclose(sysVk);
     return name;
+}
+
+/* System-driver preflight (2026-12-15, Mali stock): every System return path used
+ * to skip probing entirely, so DXVK met the stock Mali driver unannounced and any
+ * failure happened inside DXVK's VkInstance/VkDevice creation (its source is not in
+ * this repo -- third_party in CI -- so we cannot filter extensions/features there
+ * without a blind prepare-script patch). What we control: enumerate device
+ * extensions (vkEnumerateDeviceExtensionProperties) and features
+ * (vkGetPhysicalDeviceFeatures2, Vulkan 1.1+ core) BEFORE DXVK starts, log exactly
+ * what is missing, mark RE2_VK_SYSTEM=1 so android_main emits the System dxvk.conf
+ * keys, and gate GPL off (RE2_VK_NO_GPL) when VK_EXT_graphics_pipeline_library is
+ * absent. Missing optional items are logged, never fatal here; this does NOT prove
+ * stock Mali will open the game. Kill-switch: RE2_VK_PREFLIGHT=0. */
+static void probeSystemDriverPreflight() {
+    setenv("RE2_VK_SYSTEM", "1", 1);
+    const char* ks = std::getenv("RE2_VK_PREFLIGHT");
+    if (ks && *ks && std::atoi(ks) == 0) return;
+    void* sysVk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!sysVk) {
+        const char* dle = dlerror();
+        __android_log_print(ANDROID_LOG_ERROR, "RE2Recomp",
+            "System Vulkan preflight: dlopen(libvulkan.so) failed: %s", dle ? dle : "?");
+        std::fprintf(stderr, "[vk-preflight] dlopen(libvulkan.so) failed: %s\n", dle ? dle : "?");
+        std::fflush(stderr);
+        return;
+    }
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(sysVk, "vkGetInstanceProcAddr"));
+    auto createInst = gipa ? reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance")) : nullptr;
+    if (!createInst) { dlclose(sysVk); return; }
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkResult instRes = createInst(&ici, nullptr, &inst);
+    if (instRes != VK_SUCCESS || !inst) {
+        __android_log_print(ANDROID_LOG_ERROR, "RE2Recomp",
+            "System Vulkan preflight: vkCreateInstance VkResult=%d", (int)instRes);
+        std::fprintf(stderr, "[vk-preflight] vkCreateInstance VkResult=%d\n", (int)instRes);
+        std::fflush(stderr);
+        dlclose(sysVk);
+        return;
+    }
+    auto enumDevs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
+    auto getProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties"));
+    auto enumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(inst, "vkEnumerateDeviceExtensionProperties"));
+    auto getFeat2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst, "vkGetPhysicalDeviceFeatures2"));
+    auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+    uint32_t count = 1;
+    VkPhysicalDevice dev = VK_NULL_HANDLE;
+    VkResult enumRes = (enumDevs && getProps) ? enumDevs(inst, &count, &dev) : VK_ERROR_INITIALIZATION_FAILED;
+    if (enumRes != VK_SUCCESS || !dev) {
+        __android_log_print(ANDROID_LOG_ERROR, "RE2Recomp",
+            "System Vulkan preflight: vkEnumeratePhysicalDevices VkResult=%d count=%u",
+            (int)enumRes, count);
+        std::fprintf(stderr, "[vk-preflight] vkEnumeratePhysicalDevices VkResult=%d count=%u\n",
+                     (int)enumRes, count);
+        std::fflush(stderr);
+    }
+    if (enumRes == VK_SUCCESS && dev) {
+        VkPhysicalDeviceProperties props{};
+        getProps(dev, &props);
+        { char vb[16]; std::snprintf(vb, sizeof vb, "0x%04x", props.vendorID);
+          setenv("RE2_VK_VENDOR_ID", vb, 1); } /* android_main gates System+Mali (0x13B5) keys on this */
+        static const char* kWatchExt[] = {
+            "VK_EXT_graphics_pipeline_library", "VK_KHR_dynamic_rendering",
+            "VK_KHR_synchronization2", "VK_KHR_timeline_semaphore",
+            "VK_EXT_robustness2", "VK_KHR_fragment_shading_rate",
+            "VK_EXT_swapchain_maintenance1", "VK_KHR_present_wait",
+        };
+        bool present[sizeof(kWatchExt) / sizeof(kWatchExt[0])] = {};
+        uint32_t extCount = 0;
+        if (enumExt && enumExt(dev, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+            VkExtensionProperties* list = new VkExtensionProperties[extCount];
+            if (enumExt(dev, nullptr, &extCount, list) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < extCount; ++i)
+                    for (size_t w = 0; w < sizeof(kWatchExt) / sizeof(kWatchExt[0]); ++w)
+                        if (std::strcmp(list[i].extensionName, kWatchExt[w]) == 0) present[w] = true;
+            }
+            delete[] list;
+        }
+        std::string missing;
+        for (size_t w = 0; w < sizeof(kWatchExt) / sizeof(kWatchExt[0]); ++w)
+            if (!present[w]) { missing += missing.empty() ? "" : ","; missing += kWatchExt[w]; }
+        if (!present[0]) setenv("RE2_VK_NO_GPL", "1", 1);
+        /* Features2 chain only for core versions the device actually reports. */
+        std::string missingFeat;
+        if (getFeat2) {
+            VkPhysicalDeviceVulkan11Features f11{};
+            f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+            VkPhysicalDeviceVulkan12Features f12{};
+            f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            VkPhysicalDeviceVulkan13Features f13{};
+            f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            VkPhysicalDeviceFeatures2 feat{};
+            feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            void** tail = &feat.pNext;
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) { *tail = &f11; tail = &f11.pNext; }
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) { *tail = &f12; tail = &f12.pNext; }
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) { *tail = &f13; tail = &f13.pNext; }
+            getFeat2(dev, &feat);
+            auto note = [&missingFeat](const char* n, VkBool32 v) {
+                if (!v) { missingFeat += missingFeat.empty() ? "" : ","; missingFeat += n; }
+            };
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+                note("multiview", f11.multiview);
+                note("storageBuffer16BitAccess", f11.storageBuffer16BitAccess);
+            }
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+                note("bufferDeviceAddress", f12.bufferDeviceAddress);
+                note("descriptorIndexing", f12.descriptorIndexing);
+                note("timelineSemaphore", f12.timelineSemaphore);
+                note("shaderFloat16", f12.shaderFloat16);
+                note("storageBuffer8BitAccess", f12.storageBuffer8BitAccess);
+                note("hostQueryReset", f12.hostQueryReset);
+            }
+            if (props.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
+                note("dynamicRendering", f13.dynamicRendering);
+                note("synchronization2", f13.synchronization2);
+            }
+        }
+        __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+            "System Vulkan preflight: '%s' api=%u.%u exts=%u missing_ext=[%s] missing_feat=[%s]%s",
+            props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+            VK_API_VERSION_MINOR(props.apiVersion), extCount,
+            missing.empty() ? "none" : missing.c_str(),
+            missingFeat.empty() ? "none" : missingFeat.c_str(),
+            present[0] ? "" : " GPL gated off via RE2_VK_NO_GPL");
+        std::fprintf(stderr,
+            "[vk-preflight] System Vulkan preflight: '%s' api=%u.%u exts=%u missing_ext=[%s] missing_feat=[%s]%s\n",
+            props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+            VK_API_VERSION_MINOR(props.apiVersion), extCount,
+            missing.empty() ? "none" : missing.c_str(),
+            missingFeat.empty() ? "none" : missingFeat.c_str(),
+            present[0] ? "" : " GPL gated off via RE2_VK_NO_GPL");
+        std::fflush(stderr);
+    }
+    if (destroyInst) destroyInst(inst, nullptr);
+    dlclose(sysVk);
 }
 
 static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId, uint32_t sysApiVersion) {
@@ -264,6 +432,7 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         const char* mode = std::getenv("RE2_VK_DRIVER");
         if (!mode || !*mode) mode = "auto";
         if (std::strcmp(mode, "system") == 0) {
+            probeSystemDriverPreflight();
             setSummary("Vulkan driver: System (manual, gpu='%s')", detectedGpu.c_str());
             return;
         }
@@ -286,6 +455,7 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         if (!isCustom) {
             std::string bundled = hooks + "libvulkan_turnip.so";
             if (access(bundled.c_str(), R_OK) != 0) {
+                probeSystemDriverPreflight();
                 setSummary("Vulkan driver: System (no bundled Turnip, gpu='%s')", detectedGpu.c_str());
                 return;
             }
@@ -295,8 +465,10 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
             } else {
                 if (!isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion)) {
                     if (vendorId == 0x13B5) {
+                        probeSystemDriverPreflight();
                         setSummary("Vulkan driver: System (auto, Mali gpu='%s', no custom driver installed)", detectedGpu.c_str());
                     } else {
+                        probeSystemDriverPreflight();
                         setSummary("Vulkan driver: System (auto, gpu='%s')", detectedGpu.c_str());
                     }
                     return;
@@ -331,6 +503,8 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
     void* h = nullptr;
     void* fn = nullptr;
     std::string devName;
+    uint32_t devApiVersion = 0;
+    bool devHasGpl = false;
     bool probed = false;
     const int attempts = isCustom ? 2 : 1;
     for (int attempt = 0; attempt < attempts && !probed; ++attempt) {
@@ -352,7 +526,7 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         if (!h) continue;
         fn = resolveGipa(h);
         devName.clear();
-        if (fn && probeVulkanDriverHasAdapter(fn, &devName)) {
+        if (fn && probeVulkanDriverHasAdapter(fn, &devName, &devApiVersion, &devHasGpl)) {
             probed = true;
         } else {
             __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
@@ -368,11 +542,29 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         for (char c : devName) devLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         if (!isCustom && devLower.find("turnip") == std::string::npos) {
             dlclose(h);
+            probeSystemDriverPreflight();
             setSummary("Vulkan driver: System fallback (Turnip hook fell back to '%s', gpu='%s')",
                 devName.empty() ? drvLib.c_str() : devName.c_str(), detectedGpu.c_str());
             return;
         }
         g_vk_gipa = fn;
+        /* Graceful degradation, never abort: no GPL extension -> tell android_main
+         * (which writes dxvk.conf after this) to emit enableGraphicsPipelineLibrary
+         * = False. Async stays on. This does not make a stock Mali driver run the
+         * game; it only removes one avoidable device-creation failure mode. */
+        if (!devHasGpl) {
+            setenv("RE2_VK_NO_GPL", "1", 1);
+            __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+                "Vulkan preflight: '%s' api=%u.%u has no VK_EXT_graphics_pipeline_library; "
+                "GPL disabled via RE2_VK_NO_GPL (regular pipeline compile fallback)",
+                devName.c_str(), VK_API_VERSION_MAJOR(devApiVersion),
+                VK_API_VERSION_MINOR(devApiVersion));
+        } else {
+            __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                "Vulkan preflight: '%s' api=%u.%u GPL extension present",
+                devName.c_str(), VK_API_VERSION_MAJOR(devApiVersion),
+                VK_API_VERSION_MINOR(devApiVersion));
+        }
         if (isCustom) {
             std::string full = drvDir + drvLib;
             if (maliAutoPick) {
@@ -392,8 +584,10 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         std::string reason = "custom driver '" + (customName.empty() ? drvLib : customName) +
             "' failed to load/probe via adrenotools and direct ICD fallback (gpu='" + detectedGpu + "')";
         noteCustomDriverFailure(tempDir, reason);
+        probeSystemDriverPreflight();
         setSummary("Vulkan driver: CUSTOM DRIVER FAILED, using System (%s, gpu='%s')", drvLib.c_str(), detectedGpu.c_str());
     } else {
+        probeSystemDriverPreflight();
         setSummary("Vulkan driver: System fallback (adrenotools failed for %s, gpu='%s')", drvLib.c_str(), detectedGpu.c_str());
     }
 #else

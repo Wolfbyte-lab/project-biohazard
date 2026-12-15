@@ -181,7 +181,7 @@ public class Re7Activity extends SDLActivity {
         boolean jitPrecompile = (in != null && in.hasExtra("jit_precompile")) ? in.getBooleanExtra("jit_precompile", true) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE, true);
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
-        String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "4");
+        String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "2");
         String aspectMode = (in != null && in.hasExtra("aspect_mode")) ? in.getStringExtra("aspect_mode") : prefs.getString(Launcher.PREF_ASPECT, "full");
         String interlacedMode = (in != null && in.hasExtra("interlaced_mode")) ? in.getStringExtra("interlaced_mode") : prefs.getString(Launcher.PREF_INTERLACED, "auto");
         boolean gpuProf = (in != null && in.hasExtra("gpu_prof")) ? in.getBooleanExtra("gpu_prof", false) : prefs.getBoolean(Launcher.PREF_GPU_PROF, false);

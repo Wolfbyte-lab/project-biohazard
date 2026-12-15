@@ -9,6 +9,7 @@
 #include <android/native_window.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -56,38 +57,80 @@ CPU *w64_cpu(void);
 const char *w64_current_hostfn(void);
 int w64_user32_mode(int i, int *w, int *h);
 
+/* Crash diagnostics: mali_crash_log.txt in the user dir (same base as
+ * runtime.log/stderr.log). stderr is freopen'd onto it line-buffered and
+ * stdout appended to it, so DXVK stderr lines and w64_log's stderr mirror
+ * land there with an fflush per line (line buffering; no fsync in the hot
+ * path -- w64_log already fflushes runtime.log per line, and write() below
+ * is unbuffered). The fd is pre-opened before driver/DXVK load so the
+ * signal handler only ever calls async-signal-safe write()/fsync(). */
+static volatile int g_crash_fd = -1;
+
+static void crash_write(const char *s, size_t n)
+{
+    if (g_crash_fd >= 0) { ssize_t r = write(g_crash_fd, s, n); (void)r; }
+    ssize_t r = write(STDERR_FILENO, s, n); (void)r;
+}
+static size_t crash_puts(char *buf, size_t pos, const char *s)
+{
+    while (*s && pos < 500) buf[pos++] = *s++;
+    return pos;
+}
+static size_t crash_hex(char *buf, size_t pos, unsigned long long v)
+{
+    char tmp[16]; int n = 0;
+    if (!v) tmp[n++] = '0';
+    while (v) { tmp[n++] = "0123456789abcdef"[v & 15]; v >>= 4; }
+    pos = crash_puts(buf, pos, "0x");
+    while (n > 0 && pos < 500) buf[pos++] = tmp[--n];
+    return pos;
+}
+static size_t crash_dec(char *buf, size_t pos, long v)
+{
+    char tmp[20]; int n = 0;
+    if (v < 0) { pos = crash_puts(buf, pos, "-"); v = -v; }
+    if (!v) tmp[n++] = '0';
+    while (v) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n > 0 && pos < 500) buf[pos++] = tmp[--n];
+    return pos;
+}
+
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
-    void *hpc = NULL;
-    unsigned long long lr = 0, sp = 0;
+    /* Async-signal-safe only: no malloc/printf/dladdr/mutex (the old handler
+     * called w64_log+dladdr+backtrace here, which can deadlock if the crash
+     * happened inside malloc or the log mutex). Record signal, fault addr
+     * and host pc/lr/sp, fsync, then restore the default handler and
+     * re-raise so Android still produces its tombstone. */
+    unsigned long long hpc = 0, lr = 0, sp = 0;
 #if defined(__aarch64__)
     if (uc) {
         const mcontext_t *mc = &((ucontext_t *)uc)->uc_mcontext;
-        hpc = (void *)(uintptr_t)mc->pc;
+        hpc = (unsigned long long)mc->pc;
         lr = (unsigned long long)mc->regs[30];
         sp = (unsigned long long)mc->sp;
     }
 #elif defined(__x86_64__)
-    if (uc) hpc = (void *)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+    if (uc) hpc = (unsigned long long)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 #endif
-    Dl_info dli;
-    memset(&dli, 0, sizeof dli);
-    const char *hsym = (hpc && dladdr(hpc, &dli) && dli.dli_sname) ? dli.dli_sname : "?";
-    const char *hobj = (hpc && dli.dli_fname) ? dli.dli_fname : "?";
-    uint64_t gva = 0;
-    size_t goff = 0;
-#ifdef W64_LAZY_JIT
-    extern uint64_t w64_jit_lookup_host_pc(size_t host_pc, size_t *off_out);
-    if (hpc) gva = w64_jit_lookup_host_pc((size_t)(uintptr_t)hpc, &goff);
-#endif
-    w64_log("[CRASH] signal %d addr=%p host_pc=%p (%s in %s) lr=%#llx sp=%#llx guest_fn=%#llx+%#zx last_hostfn=%s",
-            sig, si ? si->si_addr : NULL, hpc, hsym, hobj, lr, sp,
-            (unsigned long long)gva, goff, w64_current_hostfn());
-#ifdef W64_LAZY_JIT
-    { void w64_jit_sync_fault(CPU *c); if (w64_teb) w64_jit_sync_fault(w64_cpu()); }
-#endif
-    if (w64_teb) w64_backtrace(w64_cpu());
-    fflush(stderr);
+    char buf[512]; size_t pos = 0;
+    pos = crash_puts(buf, pos, "[CRASH] signal=");
+    pos = crash_dec(buf, pos, sig);
+    pos = crash_puts(buf, pos, " addr=");
+    pos = crash_hex(buf, pos, (unsigned long long)(uintptr_t)(si ? si->si_addr : NULL));
+    pos = crash_puts(buf, pos, " host_pc=");
+    pos = crash_hex(buf, pos, hpc);
+    pos = crash_puts(buf, pos, " lr=");
+    pos = crash_hex(buf, pos, lr);
+    pos = crash_puts(buf, pos, " sp=");
+    pos = crash_hex(buf, pos, sp);
+    pos = crash_puts(buf, pos, "\n");
+    crash_write(buf, pos);
+    if (g_crash_fd >= 0) fsync(g_crash_fd);
+    signal(sig, SIG_DFL);
+    sigset_t set; sigemptyset(&set); sigaddset(&set, sig);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(sig);
     _exit(128 + sig);
 }
 
@@ -110,6 +153,14 @@ static void *cache_save_thread(void *arg)
      * (presents + paused) every 2 s for its 600 s window; save times are
      * unchanged (60 s, 360 s, 660 s, then every 300 s). */
     for (int t = 0; t < 600; t += 2) {
+        /* System+Mali pipeline-cache guard: reaching a present proves the
+         * native driver validated/used the cache, so clear the incomplete-
+         * boot marker; a crash before this leaves it for the next boot. */
+        if (hp_present_count() > 0) {
+            char mp[1200];
+            snprintf(mp, sizeof mp, "%s/.system_boot_incomplete", w64_userdir);
+            unlink(mp);
+        }
         if (w64_jit_precompile_note)
             w64_jit_precompile_note((unsigned long long)hp_present_count(), g_w64_paused);
         sleep(2);
@@ -821,10 +872,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     /* Avoid unnecessary mid-frame render-pass splits on tile-based mobile GPUs (Adreno/Mali). */
     setenv("HP_DXVK_IMPLICIT_FLUSH", "0", 0);
     {
+        /* mali_crash_log.txt: stderr (DXVK lines + w64_log mirror) truncated
+         * per session and line-buffered (fflush per line); stdout appended
+         * to the same file. runtime.log stays the primary session log.
+         * Crash fd pre-opened O_APPEND for the async-signal-safe handler. */
         char errp[1200];
-        snprintf(errp, sizeof errp, "%s/stderr.log", w64_userdir);
+        snprintf(errp, sizeof errp, "%s/mali_crash_log.txt", w64_userdir);
         if (freopen(errp, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+        if (freopen(errp, "a", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+        g_crash_fd = open(errp, O_WRONLY | O_APPEND | O_CREAT, 0666);
+        fprintf(stderr, "[crashlog] mali_crash_log.txt session start (stderr/stdout/DXVK stderr)\n");
+        fflush(stderr);
     }
+    setenv("DXVK_LOG_LEVEL", "info", 0); /* DXVK's own *_d3d11/_dxgi logs in DXVK_LOG_PATH=userdir */
     {
         static uint8_t altstack[1 << 16];
         stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
@@ -888,10 +948,40 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
     int async_on = (strcmp(async_mode, "off") != 0);
     int gpl_on = (strcmp(async_mode, "async") != 0);
+    /* Driver preflight (vk_driver.cpp) sets RE2_VK_NO_GPL when the selected
+     * Vulkan driver lacks VK_EXT_graphics_pipeline_library: requesting GPL in
+     * dxvk.conf there can fail DXVK logical-device creation. Degrade to regular
+     * pipeline compilation (async stays on) instead of aborting. */
+    if (gpl_on && getenv("RE2_VK_NO_GPL") && atoi(getenv("RE2_VK_NO_GPL")) != 0) {
+        gpl_on = 0;
+        w64_log("[android] GPL disabled by driver preflight (no VK_EXT_graphics_pipeline_library); async pipeline compile fallback");
+    }
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
     setenv("DXVK_GPLASYNCCACHE", (is_dxvk_269 && async_on && gpl_on) ? "1" : "0", 1);
+    /* System (stock) driver on ARM Mali (vendor 0x13B5, from vk_driver
+     * preflight): light DXVK defaults + 2048 MB VRAM cap + pipeline-cache
+     * guard, scoped to this mode only -- PanVK/custom path untouched. */
+    const char *vendor_env = getenv("RE2_VK_VENDOR_ID");
+    int system_mali = getenv("RE2_VK_SYSTEM") && atoi(getenv("RE2_VK_SYSTEM")) != 0
+        && vendor_env && strtol(vendor_env, NULL, 0) == 0x13B5;
+    if (system_mali) {
+        setenv("W64_VRAM_MB", "2048", 1);
+        char mp[1200], cp[1200];
+        snprintf(mp, sizeof mp, "%s/.system_boot_incomplete", w64_userdir);
+        if (access(mp, F_OK) == 0) {
+            /* Previous System boot never reached a present: the native
+             * driver may have failed validating the pipeline cache.
+             * Drop it (DXVK rebuilds) instead of feeding it back. */
+            snprintf(cp, sizeof cp, "%s/vk_pipeline.cache", w64_userdir); unlink(cp);
+            snprintf(cp, sizeof cp, "%s/vk_pipeline.cache.tmp", w64_userdir); unlink(cp);
+            w64_log("[dxvk] System+Mali: previous boot incomplete, vk_pipeline.cache cleared");
+        }
+        FILE *mf = fopen(mp, "w"); if (mf) fclose(mf);
+        w64_log("[dxvk] System+Mali (0x13B5): VRAM cap 2048 MB, compilerThreads=2, tearFree=False, disableMsaa=True, tbdrSafe=%s",
+                tbdr_safe ? "on" : "off");
+    }
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
-    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 4;
+    int compiler_threads = system_mali ? 2 : ((sh_env && *sh_env) ? atoi(sh_env) : 2); /* Mali default: 2 compiler threads leave big cores to the game/JIT; launcher choice still wins */
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
 
@@ -900,13 +990,50 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
         FILE *cf = fopen(confp, "w");
         if (cf) {
+            /* Mali-G57 TBDR defaults (2026-12-15, Eai request; keys verified
+             * against the DXVK dxvk.conf reference, present since 1.9.2):
+             * maxFeatureLevel=11_0 caps the reported D3D11 level at what
+             * RE7 (DX11 non-RT) needs, avoiding 11_1/12_x code paths PanVK
+             * may expose poorly; maxTessFactor=8 is the minimum supported
+             * cap (8..64) -- it limits tessellation cost, it does NOT
+             * disable tessellation, and there is no safe DXVK key to
+             * disable compute shaders (RE7 uses compute for effects;
+             * killing it would break rendering), so none is emitted.
+             * relaxedBarriers=True is the requested Mali default and is no
+             * longer gated by TBDR Safe (that toggle still gates
+             * ignoreGraphicsBarriers + the TBDR_OPT/RP_OPT env shortcuts);
+             * HP_DXVK_RELAXED_BARRIERS=0 is the kill-switch if corruption
+             * appears. Risk class: ignored UAV hazards can corrupt
+             * textures/decals -- unproven on Eai's phone until his test. */
+            const char *rb_env = getenv("HP_DXVK_RELAXED_BARRIERS");
+            int relaxed_barriers = !(rb_env && *rb_env && atoi(rb_env) == 0);
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
+                "d3d11.maxFeatureLevel = 11_0\n"
+                "d3d11.maxTessFactor = 8\n"
                 "d3d11.relaxedBarriers = %s\n"
                 "d3d11.floatControls = False\n"
                 "dxgi.maxFrameLatency = %d\n",
-                tbdr_safe ? "False" : "True",
+                relaxed_barriers ? "True" : "False",
                 frame_q);
+            /* System (stock) driver mode, marked by vk_driver.cpp preflight
+             * (RE2_VK_SYSTEM=1): hideNvidiaGpu is a real dxvk.conf key
+             * (present since 1.9.2) -- some games take NVIDIA code paths
+             * from the reported vendor and crash on Mali; reporting a
+             * non-NVIDIA GPU avoids that. maxFeatureLevel=11_0 above is in
+             * the common block, so System is already covered. PanVK/custom
+             * path does not emit this (proven working, untouched). */
+            if (getenv("RE2_VK_SYSTEM") && atoi(getenv("RE2_VK_SYSTEM")) != 0) {
+                fprintf(cf, "dxvk.hideNvidiaGpu = True\n");
+                if (system_mali)
+                    /* dxvk.tearFree is a real DXVK key (present since
+                     * 1.9.2); False avoids tear-free present paths the
+                     * stock Mali WSI handles poorly. disableMsaa=True
+                     * and maxFeatureLevel=11_0 are already in the
+                     * common block above. */
+                    fprintf(cf, "dxvk.tearFree = False\n");
+                w64_log("[dxvk] System driver mode: dxvk.hideNvidiaGpu=True, d3d11.maxFeatureLevel=11_0");
+            }
             /* WinlatorMali evidence (Eai's own logs, 2026-12-12): the
              * wrapper-leegao stack runs DXVK 1.10.3-async with an aggressive
              * conf. Keys are adopted only where support is evidenced:

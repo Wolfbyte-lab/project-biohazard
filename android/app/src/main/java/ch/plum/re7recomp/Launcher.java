@@ -268,7 +268,7 @@ public class Launcher extends Activity {
 
         String cpus = p.getString(PREF_CPU_CORES, "auto");
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
-        String sh = p.getString(PREF_SHADER_THREADS, "4");
+        String sh = p.getString(PREF_SHADER_THREADS, "2");
         shaderBtn.setText(getString(R.string.setting_shader_threads, sh));
         String asp = p.getString(PREF_ASPECT, "full");
         int aspStr = R.string.aspect_full;
@@ -422,7 +422,7 @@ public class Launcher extends Activity {
           .append(" jitPrecompile=").append(p.getBoolean(PREF_JIT_PRECOMPILE, true))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
-          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "4")).append('\n');
+          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "2")).append('\n');
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) {
             sb.append("Custom Vulkan Driver: ").append(cd.name).append(" (").append(cd.dirPath).append('/').append(cd.libName).append(")\n");
@@ -490,7 +490,8 @@ public class Launcher extends Activity {
         if (hasLog) {
             appendTailFiltered(sb, logFile, 256L * 1024L, "copy-log");
         }
-        File errFile = new File(userDir(this), "stderr.log");
+        File errFile = new File(userDir(this), "mali_crash_log.txt");
+        if (!errFile.isFile()) errFile = new File(userDir(this), "stderr.log");
         if (errFile.isFile() && errFile.length() > 0L) {
             String errTail = readSmallFile(errFile);
             if (!errTail.isEmpty()) {
@@ -513,16 +514,17 @@ public class Launcher extends Activity {
         sb.append("\n=== runtime.log ===\n");
         appendTailFiltered(sb, new File(u, "runtime.log"), 2L * 1024L * 1024L, "export-log");
 
-        File errFile = new File(u, "stderr.log");
+        File errFile = new File(u, "mali_crash_log.txt");
+        if (!errFile.isFile()) errFile = new File(u, "stderr.log");
         if (errFile.isFile() && errFile.length() > 0L) {
-            sb.append("\n=== stderr.log ===\n");
+            sb.append("\n=== ").append(errFile.getName()).append(" ===\n");
             appendTailFiltered(sb, errFile, 512L * 1024L, "export-log");
         }
 
         File[] extras = u.listFiles((dir, name) -> {
             String lo = name.toLowerCase(Locale.US);
             return lo.startsWith("crash") || lo.startsWith("stopdump") || lo.startsWith("port-last-trap")
-                    || lo.endsWith("_d3d11.log") || lo.endsWith(".dmp.txt");
+                    || lo.endsWith("_d3d11.log") || lo.endsWith("_dxgi.log") || lo.endsWith(".dmp.txt");
         });
         if (extras != null && extras.length > 0) {
             java.util.Arrays.sort(extras, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
@@ -762,7 +764,7 @@ public class Launcher extends Activity {
         shaderBtn = new Button(this);
         shaderBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_SHADER_THREADS, "4");
+            String cur = p.getString(PREF_SHADER_THREADS, "2");
             String next = "2".equals(cur) ? "4" : "2";
             p.edit().putString(PREF_SHADER_THREADS, next).apply();
             updateSettingButtons();
@@ -1053,7 +1055,7 @@ public class Launcher extends Activity {
         i.putExtra("jit_precompile", p.getBoolean(PREF_JIT_PRECOMPILE, true));
         i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
-        i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "4"));
+        i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "2"));
         i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));
         i.putExtra("interlaced_mode", p.getString(PREF_INTERLACED, "auto"));
         i.putExtra("gpu_prof", p.getBoolean(PREF_GPU_PROF, false));
