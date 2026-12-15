@@ -133,7 +133,7 @@ extern "C" void hp_wsi_pin_surface(void) {
     uint32_t ph = g_surf_h ? g_surf_h : g_screen_h;
     if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)pw, (int32_t)ph, 0) == 0) {
         g_buf_w = pw; g_buf_h = ph;
-        if (!logged++) hp_wsi_notice("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u) (hp)", pw, ph, g_screen_w, g_screen_h);
+        if (!logged++) hp_wsi_notice("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u), window now %dx%d (hp)", pw, ph, g_screen_w, g_screen_h, (int)ANativeWindow_getWidth(g_window), (int)ANativeWindow_getHeight(g_window));
     }
 #endif
 }
@@ -144,7 +144,12 @@ void* hp_wsi_set_window(ANativeWindow* window) {
         if (window == g_window) return g_handle;
         if (window) {
             ANativeWindow_acquire(window);
-            if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)(g_surf_w ? g_surf_w : g_screen_w), (int32_t)(g_surf_h ? g_surf_h : g_screen_h), 0);
+            if (g_screen_fixed) {
+                ANativeWindow_setBuffersGeometry(window, (int32_t)(g_surf_w ? g_surf_w : g_screen_w), (int32_t)(g_surf_h ? g_surf_h : g_screen_h), 0);
+                hp_wsi_notice("[wsi] window %dx%d -> surface %ux%u (hp)",
+                    (int)ANativeWindow_getWidth(window), (int)ANativeWindow_getHeight(window),
+                    g_surf_w ? g_surf_w : g_screen_w, g_surf_h ? g_surf_h : g_screen_h);
+            }
             else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
         }
         if (g_window) ANativeWindow_release(g_window);
