@@ -2070,6 +2070,13 @@ replace("src/vulkan/vulkan_presenter.cpp",
         'extern \"C\" void hp_wsi_pin_surface(void);   /* hp: gfx/dxvk/hp_wsi.cpp */\n\n'
         "namespace dxvk::vk {")
 replace("src/vulkan/vulkan_presenter.cpp",
+        "    m_info.imageCount   = pickImageCount(caps, m_info.presentMode, desc.imageCount);\n",
+        "    m_info.imageCount   = pickImageCount(caps, m_info.presentMode, desc.imageCount);\n"
+        "    Logger::warn(str::format(\"Presenter: swapchain \", m_info.imageExtent.width, \"x\", m_info.imageExtent.height,\n"
+        "                             \" caps \", caps.currentExtent.width, \"x\", caps.currentExtent.height,\n"
+        "                             \" want \", desc.imageExtent.width, \"x\", desc.imageExtent.height, \" (hp)\"));\n")
+
+replace("src/vulkan/vulkan_presenter.cpp",
         "  VkResult Presenter::recreateSwapChain(const PresenterDesc& desc) {\n"
         "    if (m_swapchain)\n"
         "      destroySwapchain();\n",
