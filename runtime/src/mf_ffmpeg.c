@@ -155,6 +155,21 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
     if (!c->dec) { sw_ctx_close(c); return -1; }
     if (avcodec_parameters_to_context(c->dec, st->codecpar) < 0) { sw_ctx_close(c); return -1; }
     c->dec->pkt_timebase = st->time_base;
+    /* Phones have to fit a 1080p60 stream into a frame budget, and this software path is
+     * the only decoder these movies have. FAST drops the checks that do not change the
+     * picture on valid streams. */
+    c->dec->flags2 |= AV_CODEC_FLAG2_FAST;
+    if (type == AVMEDIA_TYPE_VIDEO) {
+        /* VC-1's in-loop filter is a large slice of the decode cost, and the movie is
+         * drawn at the launcher's resolution, well below the stream size. */
+        c->dec->skip_loop_filter = AVDISCARD_ALL;
+        /* B frames are never references in VC-1, so dropping them cannot corrupt the
+         * picture and it halves the work on a 60 fps stream. HP_SW_KEEP_ALL_FRAMES=1
+         * keeps every frame when the user wants maximum smoothness. */
+        const char *keep = getenv("HP_SW_KEEP_ALL_FRAMES");
+        if (!(keep && *keep && atoi(keep) != 0))
+            c->dec->skip_frame = AVDISCARD_NONREF;
+    }
     if (thread_count > 1) {
         c->dec->thread_count = thread_count;
         c->dec->thread_type = FF_THREAD_FRAME;
@@ -281,9 +296,12 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
 {
     mf_sw_video *v = (mf_sw_video *)calloc(1, sizeof(*v));
     if (!v) return NULL;
-    /* Frame threading on a phone: 2 threads is enough to clear 1080p VC-1 in real time
-     * without holding too many decoded 1080p frames in memory. */
-    if (sw_ctx_open(&v->c, fd, total_bytes, AVMEDIA_TYPE_VIDEO, "video", 2) < 0) {
+    /* Frame threading on a phone: use every big core we are given, up to four, since two
+     * could not clear 1080p VC-1 at 60 fps on the Adreno 640 class SoC. Each thread holds
+     * one decoded frame (about 3 MB at 1080p), so four is still cheap. */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int vthreads = ncpu >= 4 ? 4 : (ncpu >= 2 ? (int)ncpu : 2);
+    if (sw_ctx_open(&v->c, fd, total_bytes, AVMEDIA_TYPE_VIDEO, "video", vthreads) < 0) {
         free(v);
         return NULL;
     }
@@ -312,6 +330,8 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
     if (dur > 0) v->duration_100ns = (uint64_t)dur * 10ull;
     w64_log("[mf-sw] video: software VC-1 decode ready %ux%u @ %u/%u fps dur=%.2fs",
             v->w, v->h, v->fps_num, v->fps_den, (double)dur / 1e6);
+    w64_log("[mf-sw] video: decode tuned threads=%d fast=1 loopfilter=skip nonref=%s",
+            v->c.dec->thread_count, v->c.dec->skip_frame == AVDISCARD_NONREF ? "skip" : "keep");
     return v;
 }
 
@@ -346,7 +366,15 @@ static uint8_t *sw_frame_to_nv12(mf_sw_video *v, const AVFrame *f, size_t *out_l
         uint8_t *d = duv + (size_t)y * w;
         const uint8_t *u = su + (size_t)y * (size_t)f->linesize[1];
         const uint8_t *vv = sv + (size_t)y * (size_t)f->linesize[2];
-        for (uint32_t x = 0; x < w / 2u; x++) {
+        /* Two chroma pairs per store: the per-byte version cost about a million scattered
+         * writes per 1080p frame, which at 60 fps is real time on a phone. */
+        uint32_t x = 0;
+        for (; x + 2u <= w / 2u; x += 2u) {
+            uint32_t p = (uint32_t)u[x] | ((uint32_t)vv[x] << 8)
+                       | ((uint32_t)u[x + 1u] << 16) | ((uint32_t)vv[x + 1u] << 24);
+            memcpy(d + (size_t)x * 2u, &p, sizeof p);
+        }
+        for (; x < w / 2u; x++) {
             d[x * 2u] = u[x];
             d[x * 2u + 1u] = vv[x];
         }
