@@ -27,6 +27,8 @@ static void screen_init(void)
     if (s) sscanf(s, "%dx%d", &g_sw, &g_sh);
 }
 void w64_user32_set_screen(int w, int h) { screen_init(); g_sw = w; g_sh = h; }
+/* the size the guest currently believes the display is (ChangeDisplaySettings follows it) */
+void w64_user32_screen(int *w, int *h) { screen_init(); if (w) *w = g_sw; if (h) *h = g_sh; }
 void w64_user32_set_hz(int hz) { screen_init(); if (hz >= 24 && hz <= 240) g_hz = hz; }
 
 /* ------------------------------------------------------------------ classes + windows */
@@ -690,8 +692,6 @@ static void enum_display(CPU *c, int wide)
  * this was an unimplemented stub, so the game changed its Screen Resolution setting and nothing
  * else changed: the reported screen size stayed at the launcher resolution and the swap chain with
  * it. Make the choice real, clamped to the launcher resolution as the ceiling. */
-void hp_wsi_set_current_size(uint32_t w, uint32_t h);
-
 static void change_display(CPU *c, int wide)
 {
     screen_init();
@@ -712,7 +712,6 @@ static void change_display(CPU *c, int wide)
     }
     if (w != g_sw || h != g_sh) w64_log("[user32] ChangeDisplaySettings %dx%d -> screen %dx%d", g_sw, g_sh, w, h);
     g_sw = w; g_sh = h;
-    hp_wsi_set_current_size((uint32_t)w, (uint32_t)h);
     RET(0);
 }
 static void ChangeDisplaySettingsW_(CPU *c) { change_display(c, 1); }
