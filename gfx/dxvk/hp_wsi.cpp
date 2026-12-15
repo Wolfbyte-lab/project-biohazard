@@ -42,9 +42,9 @@ static void hp_wsi_notice(const char* fmt, ...) {
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    Logger::warn(std::string(buf));
+    dxvk::Logger::warn(std::string(buf));
 }
 
 namespace {
