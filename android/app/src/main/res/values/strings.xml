@@ -54,6 +54,9 @@
     <string name="setting_perf_log">Telemetry Log: %1$s</string>
     <string name="setting_jit_compat">JIT Compat Mode: %1$s</string>
     <string name="setting_jit_precompile">JIT Precompile (Loading): %1$s</string>
+    <string name="setting_jit_precompile_all">Precompile Everything (.pdata): %1$s</string>
+    <string name="status_jit_precompile_all_armed">Full precompile armed for next launch. It resumes across sessions on little cores and may take tens of minutes; progress is in the log/diagnostics. Tap again to cancel.</string>
+    <string name="status_jit_precompile_all_cancelled">Full precompile cancelled. Already compiled functions stay in the JIT cache.</string>
     <string name="setting_res_idx_fix">Resolution Index Fix: %1$s</string>
     <string name="status_clear_confirm">Tap again to clear the %1$s cache. This forces recompilation on next launch.</string>
     <string name="setting_cpu_cores">CPU Cores: %1$s</string>
@@ -128,4 +131,13 @@
     <string name="imp_zip_bad_local">corrupt ZIP local header for %1$s</string>
     <string name="imp_zip_bad_method">unsupported ZIP compression (%1$d) for %2$s</string>
     <string name="imp_write_failed">cannot write: %1$s</string>
+    <string name="back_again_to_close">Press back again to close the game</string>
+    <string name="quick_exit_to_launcher">Exit to Launcher</string>
+    <string name="quick_exit_confirm">Tap again to exit to Launcher</string>
+    <string name="loading_starting">Starting…</string>
+    <string name="loading_vulkan">Starting Vulkan / DXVK…</string>
+    <string name="loading_mapping">Mapping executable…</string>
+    <string name="loading_jit">Precompiling JIT functions (%1$d / %2$d)…</string>
+    <string name="loading_game">Starting game…</string>
+    <string name="loading_elapsed">Elapsed: %1$s</string>
 </resources>

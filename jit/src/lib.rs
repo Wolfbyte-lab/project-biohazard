@@ -31,6 +31,40 @@ const STAGING_MAX_SPEC_INSNS: usize = 8192;
 const STAGING_MAX_SPEC_ONE_INSNS: usize = 1024;
 const STAGING_SPEC_BUDGET_MS: u128 = 3;
 
+/// Speculative-neighbor budget under demand bursts. The demanded function
+/// always compiles on its (blocking) guest thread -- pinning that thread to
+/// little cores would slow the demanded compile and leak affinity into
+/// guest execution after return. The speculative neighbors are the
+/// background-like part: when several guest threads demand-compile at once
+/// (new-area burst, log 0.4.12: compiled 16386/32768, staging 32 MiB, fps
+/// 4.2-6.7 while background precompile was off/no_manifest), they stop
+/// adding neighbor work that competes with render on the big cores.
+/// active<=1: full budget; active==2: 1 ms; active>=3: no speculation.
+/// W64_JIT_STAGING_SPEC_MS overrides the base budget (0..=3).
+fn spec_budget_ms(active: u64, base: u128) -> u128 {
+    match active {
+        0 | 1 => base,
+        2 => base.min(1),
+        _ => 0,
+    }
+}
+
+fn staging_spec_base_ms() -> u128 {
+    static BASE: OnceLock<u128> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        let raw = std::env::var("W64_JIT_STAGING_SPEC_MS").unwrap_or_default();
+        let base = raw
+            .trim()
+            .parse::<u128>()
+            .map(|v| v.min(STAGING_SPEC_BUDGET_MS))
+            .unwrap_or(STAGING_SPEC_BUDGET_MS);
+        eprintln!(
+            "[jit] staging spec budget base_ms={base} burst_gate=active>=3:0,active==2:min(1) (W64_JIT_STAGING_SPEC_MS={raw:?})"
+        );
+        base
+    })
+}
+
 /// Staging target in bytes, from `W64_JIT_STAGING` (read once, logged once):
 /// unset/`1` = one host page (16 KiB on the target device, so a full batch
 /// packs into a single page instead of one page per function), `0` = off
@@ -141,6 +175,11 @@ pub(crate) struct JitEngine {
     pub(crate) demand_lock_wait_total_us: AtomicU64,
     pub(crate) demand_lock_wait_max_us: AtomicU64,
     pub(crate) demand_lock_wait_over5ms: AtomicU64,
+    /// Concurrent demand compiles right now / peak, and batches whose
+    /// speculative neighbors were skipped by the burst gate.
+    demand_active: AtomicU64,
+    demand_active_max: AtomicU64,
+    staging_spec_skipped_burst: AtomicU64,
     /// Bumped on every w64_jit_init; stale precompile workers stop.
     pub(crate) pre_gen: AtomicU64,
 }
@@ -163,6 +202,9 @@ impl JitEngine {
             demand_lock_wait_total_us: AtomicU64::new(0),
             demand_lock_wait_max_us: AtomicU64::new(0),
             demand_lock_wait_over5ms: AtomicU64::new(0),
+            demand_active: AtomicU64::new(0),
+            demand_active_max: AtomicU64::new(0),
+            staging_spec_skipped_burst: AtomicU64::new(0),
             pre_gen: AtomicU64::new(0),
         }
     }
@@ -206,6 +248,16 @@ impl JitEngine {
         } else {
             Some(self.compile_lock.lock().unwrap())
         };
+        struct DemandGuard<'a>(&'a AtomicU64);
+        impl Drop for DemandGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let active_now = self.demand_active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.demand_active_max
+            .fetch_max(active_now, Ordering::Relaxed);
+        let _demand_guard = DemandGuard(&self.demand_active);
         if let Some(hit) = self.nt_table.get_tagged(target) {
             return Some(hit);
         }
@@ -270,6 +322,12 @@ impl JitEngine {
         let mut batch: Vec<StagedFn> = vec![demanded];
         let mut batch_bytes = aligned(batch[0].patched.len());
         let spec_start = Instant::now();
+        let active_at_spec = self.demand_active.load(Ordering::Relaxed);
+        let spec_budget = spec_budget_ms(active_at_spec, staging_spec_base_ms());
+        if spec_budget == 0 {
+            self.staging_spec_skipped_burst
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut spec_insns = 0usize;
         let mut scanned = 0usize;
         // First `.pdata` entry strictly after the demanded VA; ranges are
@@ -279,7 +337,7 @@ impl JitEngine {
             if batch.len() >= STAGING_MAX_FUNCS
                 || batch_bytes >= target_bytes
                 || scanned >= STAGING_MAX_SCAN
-                || spec_start.elapsed().as_millis() >= STAGING_SPEC_BUDGET_MS
+                || spec_start.elapsed().as_millis() >= spec_budget
             {
                 break;
             }
@@ -372,7 +430,7 @@ impl JitEngine {
         let n = prev + published;
         if published > 0 && (n <= 8 || prev == 0 || prev.leading_zeros() != n.leading_zeros()) {
             eprintln!(
-                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={} staging_batches={} staging_funcs={} staging_spec={} staging_bytes={} staging_pages_saved_est={} demand_lock_wait_max_ms={:.2}",
+                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={} staging_batches={} staging_funcs={} staging_spec={} staging_bytes={} staging_pages_saved_est={} demand_lock_wait_max_ms={:.2} demand_active_max={} spec_skipped_burst={}",
                 insns,
                 batch[0].patched.len(),
                 has_eh as u8,
@@ -382,6 +440,8 @@ impl JitEngine {
                 self.staging_bytes.load(Ordering::Relaxed),
                 self.staging_pages_saved_est.load(Ordering::Relaxed),
                 self.demand_lock_wait_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                self.demand_active_max.load(Ordering::Relaxed),
+                self.staging_spec_skipped_burst.load(Ordering::Relaxed),
             );
         }
         match ptrs[0] {
@@ -408,18 +468,26 @@ impl JitEngine {
 
     /// Append disk-cache records for publish winners only. Caller must NOT
     /// hold compile_lock: append may sync_data on FUSE storage.
-    fn append_cache_winners(&self, batch: &[StagedFn], winners: &[bool]) {
+    fn append_cache_winners(&self, batch: &[StagedFn], winners: &[bool]) -> usize {
+        let mut failed = 0usize;
         if let Ok(cache_guard) = self.cache.read() {
             if let Some(ref dc) = *cache_guard {
                 for (f, winner) in batch.iter().zip(winners.iter()) {
                     if *winner {
                         if let Some(comp) = &f.unpatched {
-                            dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp);
+                            if !dc.append(f.va, if f.has_eh { FLAG_EH } else { 0 }, comp) {
+                                failed += 1;
+                            }
                         }
                     }
                 }
+            } else {
+                failed = winners.iter().filter(|&&w| w).count();
             }
+        } else {
+            failed = winners.iter().filter(|&&w| w).count();
         }
+        failed
     }
 
     /// Publish a staged batch. Caller must hold compile_lock. Functions
@@ -463,11 +531,12 @@ impl JitEngine {
     /// a demand that arrives after publish finds the table entry and does
     /// not append a duplicate. Crash between publish and append only
     /// loses the record (recompiled next boot). Returns
-    /// (published, dup_dropped, published_bytes, publish_lock_hold_us).
+    /// (published, dup_dropped, published_bytes, publish_lock_hold_us,
+    /// cache_append_failed).
     pub(crate) fn publish_precompiled(
         &self,
         batch: Vec<StagedFn>,
-    ) -> Result<(usize, usize, u64, u64), String> {
+    ) -> Result<(usize, usize, u64, u64, usize), String> {
         let (ptrs, hold_us) = {
             let _guard = self.compile_lock.lock().unwrap();
             let start = Instant::now();
@@ -477,14 +546,14 @@ impl JitEngine {
         let mut published = 0usize;
         let mut bytes = 0u64;
         let winners: Vec<bool> = ptrs.iter().map(|p| p.is_some()).collect();
-        self.append_cache_winners(&batch, &winners);
+        let cache_failed = self.append_cache_winners(&batch, &winners);
         for (f, ptr) in batch.iter().zip(ptrs.iter()) {
             if ptr.is_some() {
                 published += 1;
                 bytes += f.patched.len() as u64;
             }
         }
-        Ok((published, batch.len() - published, bytes, hold_us))
+        Ok((published, batch.len() - published, bytes, hold_us, cache_failed))
     }
 
     /// Old page-per-function publish, kept as kill-switch/fallback path.
@@ -815,6 +884,16 @@ mod tests {
     }
 
     #[test]
+    fn spec_budget_gates_under_demand_burst() {
+        assert_eq!(spec_budget_ms(0, 3), 3);
+        assert_eq!(spec_budget_ms(1, 3), 3);
+        assert_eq!(spec_budget_ms(2, 3), 1);
+        assert_eq!(spec_budget_ms(3, 3), 0);
+        assert_eq!(spec_budget_ms(8, 3), 0);
+        assert_eq!(spec_budget_ms(1, 0), 0);
+    }
+
+    #[test]
     fn compile_one_parallel_is_byte_identical_to_serial() {
         // The precompile safety premise: compile_one is pure and may run
         // on background threads concurrently with demand compilation.
@@ -879,8 +958,8 @@ mod tests {
             let b = scope.spawn(|| eng.publish_precompiled(mk_batch()));
             (a.join().unwrap(), b.join().unwrap())
         });
-        let (p1, d1, _, _) = r1.expect("publish a");
-        let (p2, d2, _, _) = r2.expect("publish b");
+        let (p1, d1, _, _, _) = r1.expect("publish a");
+        let (p2, d2, _, _, _) = r2.expect("publish b");
         assert_eq!(p1 + p2, 1, "exactly one winner");
         assert_eq!(d1 + d2, 1, "exactly one dup dropped");
         assert!(eng.nt_table.contains_quiet(va));

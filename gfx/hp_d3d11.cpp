@@ -682,7 +682,10 @@ static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
 static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
 static int stutter_on() {
     static int on = -1;
-    if (on < 0) on = getenv("HP_STUTTER") && atoi(getenv("HP_STUTTER")) != 0 ? 1 : 0;
+    /* Default ON (0.4.13): the house-entry collapse (300 presents in 71 s,
+     * audio unaffected, no errors) needs frame-time evidence in every log.
+     * Summary every 150f; spike lines only for dt>=250ms, capped. HP_STUTTER=0 off. */
+    if (on < 0) { const char* e = getenv("HP_STUTTER"); on = (!e || atoi(e) != 0) ? 1 : 0; }
     return on;
 }
 extern "C" void hp_stutter_add_pipe(int is_compute, uint64_t us) {
@@ -838,9 +841,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             float pr = (float)(pt1 - pt0) / 1000.0f;
             int bi = dt < 20 ? 0 : dt < 30 ? 1 : dt < 45 ? 2 : dt < 80 ? 3 : dt < 150 ? 4 : 5;
             bkt[bi]++;
-            if (dt >= 55.0f) {
+            if (dt >= 250.0f) {
                 static int spk = 0;
-                if (spk++ < 200)
+                if (spk++ < 50)
                     w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms)",
                             n, dt, pr, sync, gp_n, gp_us / 1000.0, cp_n, cp_us / 1000.0, sp_n, sp_us / 1000.0);
             }

@@ -49,6 +49,17 @@ void w64_user32_key(int vk, int down);
 void w64_user32_click(int x, int y);
 void w64_user32_hold_frames(int n);
 unsigned long hp_present_count(void);
+
+/* Boot stage for the Java loading overlay (polled via JNI, never blocks):
+ * 0 starting, 1 Vulkan driver/DXVK backend load, 2 mapping executable +
+ * JIT cache load (w64_load), 3 game entry running (Vulkan device creation
+ * inside, waiting for the first DXGI present). nativeGetBootStage returns
+ * 100 once a real frame has been presented, which removes the overlay. */
+static volatile int g_boot_stage = 0;
+static void boot_stage_set(int stage)
+{
+    __atomic_store_n(&g_boot_stage, stage, __ATOMIC_RELAXED);
+}
 void w64_xinput_set(int idx, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                     int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
@@ -201,8 +212,10 @@ static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
+    boot_stage_set(2);
     w64_log("[boot] phase=load_start");
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
+    boot_stage_set(3);
     w64_log("[boot] phase=load_done entry_start");
     g_rc = w64_run_entry();
     w64_log("[android] game returned %d", g_rc);
@@ -538,6 +551,27 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeKey(JNIEnv *env,
 {
     (void)env; (void)cls;
     if (vk) w64_user32_key((int)vk, down ? 1 : 0);
+}
+
+/* Polled by the Java loading overlay every ~250 ms on the UI thread:
+ * atomic reads only, no locks, no allocation. 100 = first real DXGI
+ * present happened, overlay removes itself. */
+JNIEXPORT jint JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetBootStage(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    if (hp_present_count() > 0) return 100;
+    return (jint)__atomic_load_n(&g_boot_stage, __ATOMIC_RELAXED);
+}
+
+/* Called from Re7Activity.onDestroy before killProcess: flush the JIT code
+ * cache and DXVK pipeline cache to stable storage so a back-button exit
+ * never loses compiled functions/pipelines since the last periodic save. */
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSyncCaches(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+    if (w64_jit_cache_sync) w64_jit_cache_sync();
+    w64_log("[android] caches synced on exit");
 }
 
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeMouseMove(JNIEnv *env, jclass cls, jfloat x, jfloat y, jboolean relative)
@@ -908,6 +942,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
 
+    boot_stage_set(1);
     /* Load selected Vulkan driver (Auto Adreno-6xx Turnip / System / Custom user .zip/.so) BEFORE DXVK init. */
     const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
     re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);

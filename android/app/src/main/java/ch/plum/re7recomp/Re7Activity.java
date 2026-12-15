@@ -1,6 +1,7 @@
 package ch.plum.re7recomp;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Build;
@@ -14,13 +15,23 @@ import android.util.Log;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import org.libsdl.app.SDLActivity;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.io.InputStream;
 
 /**
@@ -30,7 +41,20 @@ import java.io.InputStream;
  */
 public class Re7Activity extends SDLActivity {
     private PadView padView;
+    private long lastBackMs = 0;
+    private long lastBackHandledMs = 0;
+    private boolean exitToLauncherStarted;
+    private OnBackInvokedCallback backCallback;
     private String touchMode = "auto";
+    /* Loading overlay: native Views above the SDL surface (surface size and
+     * swapchain untouched), removed on the first real DXGI present. */
+    private LinearLayout loadingOverlay;
+    private TextView loadingStatus;
+    private TextView loadingElapsed;
+    private ProgressBar loadingBar;
+    private android.os.Handler loadingHandler;
+    private long loadingStartMs;
+    private File loadingProgressFile;
     private static volatile Vibrator sVibrator;
 
     @SuppressWarnings("deprecation")
@@ -142,9 +166,20 @@ public class Re7Activity extends SDLActivity {
     static native void nativeSetMouseSens(float sens);
     static native int nativeGetFpsTenths();
     static native String nativeGetDxvkName();
+    static native void nativeSyncCaches();
+    static native int nativeGetBootStage();
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        /* Predictive back (Android 13+/16 gesture): with
+         * enableOnBackInvokedCallback in the manifest, the system routes
+         * gesture back here instead of onBackPressed/KEYCODE_BACK. Register
+         * before any early return so back always has a way out. */
+        if (Build.VERSION.SDK_INT >= 33 && backCallback == null) {
+            backCallback = this::handleBack;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
         if (mSurface == null) return;
         initVibrator();
         try { nativeBindHost(); } catch (Throwable ignored) { }
@@ -161,6 +196,7 @@ public class Re7Activity extends SDLActivity {
             mLayout.addView(padView,
                     new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             mSurface.requestFocus();
+            showLoadingOverlay();
         }
 
         /* Accessible saves in Android/media/<pkg>/saves */
@@ -172,13 +208,15 @@ public class Re7Activity extends SDLActivity {
         int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
-        /* Telemetry is opt-in (default off since 0.4.4): the 250 Hz profiler +
-         * per-line stutter log cost heat/jitter in long sessions. A stored
-         * perf_log preference (or explicit intent extra) is always respected;
-         * only the never-touched default changed from on to off. */
+        /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
+         * since 0.4.4): it costs heat/jitter in long sessions. A stored
+         * perf_log preference (or explicit intent extra) is always respected.
+         * HP_STUTTER is separate and born on below: its capped summary/spike
+         * lines are the frame-time evidence every log needs. */
         boolean perfLog = (in != null && in.hasExtra("perf_log")) ? in.getBooleanExtra("perf_log", false) : prefs.getBoolean(Launcher.PREF_PERF_LOG, false);
         boolean jitCompat = (in != null && in.hasExtra("jit_compat")) ? in.getBooleanExtra("jit_compat", false) : prefs.getBoolean(Launcher.PREF_JIT_COMPAT, false);
         boolean jitPrecompile = (in != null && in.hasExtra("jit_precompile")) ? in.getBooleanExtra("jit_precompile", true) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE, true);
+        boolean jitPrecompileAll = (in != null && in.hasExtra("jit_precompile_all")) ? in.getBooleanExtra("jit_precompile_all", false) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, false);
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
         String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "2");
@@ -202,9 +240,13 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("W64_JIT_FULL_RELOAD", jitCompat ? "1" : "0");
         nativeSetenv("W64_JIT_STAGING", jitCompat ? "0" : "1");
         // 0.4.6 background precompile: default on, forced off in JIT Compat.
-        nativeSetenv("W64_JIT_PRECOMPILE", (jitPrecompile && !jitCompat) ? "1" : "0");
+        nativeSetenv("W64_JIT_PRECOMPILE", ((jitPrecompile || jitPrecompileAll) && !jitCompat) ? "1" : "0");
+        // Explicit full .pdata sweep: resumable, little cores, progress/cancel
+        // files in jit_cache. Cache cap raised only for this opt-in mode.
+        nativeSetenv("W64_JIT_PRECOMPILE_ALL", (jitPrecompileAll && !jitCompat) ? "1" : "0");
+        nativeSetenv("W64_JIT_CACHE_MAX_MB", (jitPrecompileAll && !jitCompat) ? "1024" : "256");
         nativeSetenv("HP_RES_IDX_FIX", resIdxFix ? "1" : "0");
-        nativeSetenv("HP_STUTTER", perfLog ? "1" : "0");
+        nativeSetenv("HP_STUTTER", "1");
         nativeSetenv("HP_GPU_PROF", gpuProf ? "1" : "0");
         nativeSetenv("HP_MAX_FRAME_LATENCY", String.valueOf(frameQueue));
         nativeSetenv("HP_TBDR_SAFE", tbdrSafe ? "1" : "0");
@@ -331,11 +373,195 @@ public class Re7Activity extends SDLActivity {
         }
     }
 
+
+    /* Black screen during boot looks like a hang: show title, spinner/bar,
+     * current boot status and elapsed time until the first DXGI present.
+     * Polls nativeGetBootStage() (atomic reads) on the UI thread; the JIT
+     * precompile X/Y comes from jit_cache/precompile_all.progress when that
+     * file is fresh from this session and incomplete. The overlay is not
+     * clickable/focusable, so surface input and focus are untouched. */
+    private void showLoadingOverlay() {
+        if (mLayout == null || loadingOverlay != null) return;
+        float d = getResources().getDisplayMetrics().density;
+        loadingOverlay = new LinearLayout(this);
+        loadingOverlay.setOrientation(LinearLayout.VERTICAL);
+        loadingOverlay.setGravity(Gravity.CENTER);
+        loadingOverlay.setBackgroundColor(Color.BLACK);
+        loadingOverlay.setClickable(false);
+        loadingOverlay.setFocusable(false);
+        TextView title = new TextView(this);
+        title.setText(R.string.app_name);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(28);
+        title.setGravity(Gravity.CENTER);
+        loadingOverlay.addView(title);
+        loadingBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        loadingBar.setIndeterminate(true);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                (int) (420 * d), ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.topMargin = (int) (24 * d);
+        loadingOverlay.addView(loadingBar, barLp);
+        loadingStatus = new TextView(this);
+        loadingStatus.setText(R.string.loading_starting);
+        loadingStatus.setTextColor(Color.LTGRAY);
+        loadingStatus.setTextSize(16);
+        loadingStatus.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = (int) (16 * d);
+        loadingOverlay.addView(loadingStatus, stLp);
+        loadingElapsed = new TextView(this);
+        loadingElapsed.setTextColor(Color.GRAY);
+        loadingElapsed.setTextSize(14);
+        loadingElapsed.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams elLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elLp.topMargin = (int) (8 * d);
+        loadingOverlay.addView(loadingElapsed, elLp);
+        mLayout.addView(loadingOverlay,
+                new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        loadingStartMs = android.os.SystemClock.uptimeMillis();
+        try { loadingProgressFile = new File(Launcher.jitCacheDir(this), "precompile_all.progress"); }
+        catch (Throwable ignored) { loadingProgressFile = null; }
+        loadingHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        loadingHandler.postDelayed(this::pollLoadingOverlay, 250);
+    }
+
+    private void pollLoadingOverlay() {
+        if (loadingOverlay == null) return;
+        int stage = 0;
+        try { stage = nativeGetBootStage(); } catch (Throwable ignored) { }
+        if (stage >= 100) { hideLoadingOverlay(); return; }
+        long elapsedS = (android.os.SystemClock.uptimeMillis() - loadingStartMs) / 1000;
+        loadingElapsed.setText(getString(R.string.loading_elapsed,
+                String.format(java.util.Locale.US, "%d:%02d", elapsedS / 60, elapsedS % 60)));
+        long[] jit = readJitProgress();
+        if (jit != null) {
+            loadingStatus.setText(getString(R.string.loading_jit, jit[0], jit[1]));
+            if (loadingBar.isIndeterminate()) {
+                loadingBar.setIndeterminate(false);
+                loadingBar.setMax(1000);
+            }
+            loadingBar.setProgress((int) (jit[1] > 0 ? jit[0] * 1000 / jit[1] : 0));
+        } else {
+            if (!loadingBar.isIndeterminate()) loadingBar.setIndeterminate(true);
+            int res = stage >= 3 ? R.string.loading_game
+                    : stage == 2 ? R.string.loading_mapping
+                    : stage == 1 ? R.string.loading_vulkan
+                    : R.string.loading_starting;
+            loadingStatus.setText(res);
+        }
+        if (loadingHandler != null) loadingHandler.postDelayed(this::pollLoadingOverlay, 250);
+    }
+
+    /* Fresh (this session) incomplete precompile progress, or null. A stale
+     * file from a previous session must not claim JIT work that is not
+     * running now, and a complete sweep is not boot status. */
+    private long[] readJitProgress() {
+        File f = loadingProgressFile;
+        if (f == null) return null;
+        try {
+            long ageMs = System.currentTimeMillis() - f.lastModified();
+            if (!f.isFile() || ageMs < -5000 || ageMs > 60000) return null;
+            String line;
+            try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                line = br.readLine();
+            }
+            if (line == null) return null;
+            long processed = -1, entries = -1;
+            for (String tok : line.split(" ")) {
+                if (tok.startsWith("processed=")) processed = Long.parseLong(tok.substring(10));
+                else if (tok.startsWith("entries=")) entries = Long.parseLong(tok.substring(8));
+            }
+            if (processed < 0 || entries <= 0 || processed >= entries) return null;
+            return new long[] { processed, entries };
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void hideLoadingOverlay() {
+        if (loadingHandler != null) {
+            loadingHandler.removeCallbacksAndMessages(null);
+            loadingHandler = null;
+        }
+        if (loadingOverlay != null) {
+            if (mLayout != null) mLayout.removeView(loadingOverlay);
+            loadingOverlay.setVisibility(View.GONE);
+            loadingOverlay = null;
+            loadingStatus = null;
+            loadingElapsed = null;
+            loadingBar = null;
+            Log.i("RE7Recomp", "loading overlay removed (first present)");
+        }
+    }
+
+    /* Back: 1st press = ESC to the game (pause menu); 2nd press within 2 s
+     * closes the game. Before this, BACK was consumed as ESC forever and
+     * there was no way out (gesture back included: it arrives via
+     * onBackPressed, not as a key event). exitToLauncher() reopens the
+     * Launcher, then finish() runs SDL onDestroy -> nativeQuit and our
+     * onDestroy syncs caches before killing the :game process. */
+    private void handleBack() {
+        long now = android.os.SystemClock.uptimeMillis();
+        /* One physical press can surface through more than one path
+         * (dispatchKeyEvent + OnBackInvokedCallback); collapse duplicates
+         * so a single press never counts as the double press. */
+        if (now - lastBackHandledMs < 300) return;
+        lastBackHandledMs = now;
+        if (now - lastBackMs <= 2000) {
+            Log.i("RE7Recomp", "back pressed twice: exiting to launcher");
+            exitToLauncher();
+            return;
+        }
+        lastBackMs = now;
+        nativeKey(0x1B /* VK_ESCAPE */, true);
+        nativeKey(0x1B /* VK_ESCAPE */, false);
+        Toast.makeText(this, R.string.back_again_to_close, Toast.LENGTH_SHORT).show();
+    }
+
+
+    /* Shared exit path for double-back and the Quick Settings drawer.
+     * Start the Launcher (main process) before finish(): onDestroy then
+     * syncs JIT/pipeline caches and kills only this :game process, so the
+     * freshly started Launcher survives. CLEAR_TOP/SINGLE_TOP reuses the
+     * existing Launcher instead of stacking a second copy. */
+    void exitToLauncher() {
+        if (exitToLauncherStarted || isFinishing()) return;
+        exitToLauncherStarted = true;
+        try {
+            Intent i = new Intent(this, Launcher.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
+        } catch (Throwable t) {
+            Log.w("RE7Recomp", "exitToLauncher: could not start Launcher: " + t);
+        }
+        finish();
+    }
+
+    @Override public void onBackPressed() {
+        handleBack();
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int kc = event.getKeyCode();
         if (kc == KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) nativeKey(0x1B /* VK_ESCAPE */, true);
-            else if (event.getAction() == KeyEvent.ACTION_UP) nativeKey(0x1B /* VK_ESCAPE */, false);
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                int src = event.getSource();
+                boolean fromPad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+                if (fromPad) {
+                    /* Some Bluetooth/Xbox pads report B/back as KEYCODE_BACK:
+                     * that is the game's cancel button, never an exit. ESC
+                     * only, and it must not arm the double-press close. */
+                    nativeKey(0x1B /* VK_ESCAPE */, true);
+                    nativeKey(0x1B /* VK_ESCAPE */, false);
+                } else {
+                    handleBack();
+                }
+            }
             return true;
         }
         if ("auto".equals(touchMode) && padView != null && event.getDeviceId() > 0
@@ -384,6 +610,15 @@ public class Re7Activity extends SDLActivity {
         Vibrator v = sVibrator;
         if (v != null) { try { v.cancel(); } catch (Throwable ignored) { } }
         sVibrator = null;
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback); }
+            catch (Throwable ignored) { }
+            backCallback = null;
+        }
+        hideLoadingOverlay();
+        /* Persist JIT + pipeline caches before the process is killed below;
+         * killProcess skips every native destructor/shutdown path. */
+        try { nativeSyncCaches(); } catch (Throwable ignored) { }
         super.onDestroy();
         /* Clean native process teardown so relaunch never hits SDL single-window state */
         Process.killProcess(Process.myPid());

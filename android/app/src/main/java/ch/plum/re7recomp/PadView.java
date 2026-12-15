@@ -69,11 +69,12 @@ public class PadView extends View {
     private final RectF editDoneBtn = new RectF();
     private final RectF drawerRect = new RectF();
     private final RectF drawerClose = new RectF();
-    private final RectF[] drawerRows = new RectF[7];
+    private final RectF[] drawerRows = new RectF[8];
 
     private final SharedPreferences prefs;
     private boolean shown;
     private boolean drawerOpen;
+    private long exitConfirmArmedMs = 0;
     private boolean editMode;
     private boolean showFpsOverlay;
     private float touchOpacity = 0.75f;
@@ -459,10 +460,14 @@ public class PadView extends View {
             String.format(Locale.US, "Mouse / Look Sens:  %.2f×", mouseSens),
             "Rumble:  " + rumbleLabel(),
             "FPS Overlay:  " + (showFpsOverlay ? "On" : "Off"),
+            getContext().getString(exitConfirmArmed()
+                    ? R.string.quick_exit_confirm : R.string.quick_exit_to_launcher),
         };
         for (int i = 0; i < drawerRows.length; i++) {
             RectF rr = drawerRows[i];
-            fill.setColor(i == 0 && editMode ? Color.argb(190, 196, 132, 24) : Color.argb(155, 42, 38, 44));
+            fill.setColor(i == 7 && exitConfirmArmed() ? Color.argb(210, 218, 56, 58)
+                    : i == 0 && editMode ? Color.argb(190, 196, 132, 24)
+                    : Color.argb(155, 42, 38, 44));
             stroke.setColor(Color.argb(110, 255, 255, 255));
             cv.drawRoundRect(rr, 12, 12, fill);
             cv.drawRoundRect(rr, 12, 12, stroke);
@@ -481,9 +486,15 @@ public class PadView extends View {
         return steps[(best + 1) % steps.length];
     }
 
+    private boolean exitConfirmArmed() {
+        return exitConfirmArmedMs != 0
+                && android.os.SystemClock.uptimeMillis() - exitConfirmArmedMs <= 3000;
+    }
+
     private void handleDrawerTap(float x, float y) {
         if (!drawerRect.contains(x, y) || drawerClose.contains(x, y)) {
             drawerOpen = false;
+            exitConfirmArmedMs = 0;
             if (gameSurface != null) gameSurface.requestFocus();
             invalidate();
             return;
@@ -522,6 +533,18 @@ public class PadView extends View {
                 prefs.edit().putBoolean(PREF_FPS_OVERLAY, showFpsOverlay).apply();
                 removeCallbacks(fpsTicker);
                 if (showFpsOverlay) postDelayed(fpsTicker, 250);
+                break;
+            case 7: /* Exit to Launcher: first tap arms, second within 3 s exits */
+                if (exitConfirmArmed()) {
+                    exitConfirmArmedMs = 0;
+                    drawerOpen = false;
+                    release();
+                    if (getContext() instanceof Re7Activity) {
+                        ((Re7Activity) getContext()).exitToLauncher();
+                    }
+                } else {
+                    exitConfirmArmedMs = android.os.SystemClock.uptimeMillis();
+                }
                 break;
             }
             invalidate();
@@ -635,6 +658,7 @@ public class PadView extends View {
             if (a == MotionEvent.ACTION_DOWN) {
                 if (gearBtn.contains(e.getX(), e.getY())) {
                     drawerOpen = !drawerOpen;
+                    exitConfirmArmedMs = 0;
                     if (drawerOpen) { removeCallbacks(fpsTicker); postDelayed(fpsTicker, 250); }
                     invalidate();
                     return true;
@@ -668,6 +692,7 @@ public class PadView extends View {
             if (a == MotionEvent.ACTION_DOWN) {
                 if (gearBtn.contains(e.getX(idx), e.getY(idx))) {
                     drawerOpen = false;
+                    exitConfirmArmedMs = 0;
                     if (gameSurface != null) gameSurface.requestFocus();
                     invalidate();
                 } else {

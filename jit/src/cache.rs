@@ -28,7 +28,17 @@ pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 /// cache filename carries both values so incompatible caches never share a file.
 pub const HELPER_ABI: u32 = 1;
 /// Stop persisting new functions past this size instead of growing without bound.
+/// Explicit full-precompile mode may raise it via W64_JIT_CACHE_MAX_MB
+/// (256..=1536 MiB); the default remains 256 MiB.
 pub const CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn cache_max_bytes() -> u64 {
+    std::env::var("W64_JIT_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.clamp(256, 1536) * 1024 * 1024)
+        .unwrap_or(CACHE_MAX_BYTES)
+}
 
 pub const FLAG_EH: u32 = 4;
 
@@ -467,6 +477,7 @@ fn find_compatible_aot_bundle(
 struct WriterState {
     file: File,
     written: u64,
+    max_bytes: u64,
     bytes_since_sync: u64,
     last_sync: Instant,
     full_logged: bool,
@@ -479,6 +490,7 @@ impl WriterState {
         Self {
             file,
             written,
+            max_bytes: cache_max_bytes(),
             bytes_since_sync: 0,
             last_sync: Instant::now(),
             full_logged: false,
@@ -631,7 +643,7 @@ fn scan_cache_file(
             stop_reason = "truncated_tail";
             break;
         }
-        if valid_len + rec_len > CACHE_MAX_BYTES {
+        if valid_len + rec_len > cache_max_bytes() {
             stop_reason = "over_cache_cap";
             break;
         }
@@ -1092,23 +1104,23 @@ impl DiskCache {
         )
     }
 
-    pub fn append(&self, va: u64, flags: u32, unpatched: &CompiledCode) {
+    pub fn append(&self, va: u64, flags: u32, unpatched: &CompiledCode) -> bool {
         let rec_len = 24u64 + (unpatched.relocs.len() as u64) * 8 + (unpatched.bytes.len() as u64);
         let Ok(mut guard) = self.writer.lock() else {
-            return;
+            return false;
         };
         let Some(state) = guard.as_mut() else {
-            return;
+            return false;
         };
-        if state.written + rec_len > CACHE_MAX_BYTES {
+        if state.written + rec_len > state.max_bytes {
             if !state.full_logged {
                 eprintln!(
                     "[jit] cache full ({} MiB), append disabled",
-                    CACHE_MAX_BYTES / (1024 * 1024)
+                    state.max_bytes / (1024 * 1024)
                 );
                 state.full_logged = true;
             }
-            return;
+            return false;
         }
         let mut buf = Vec::with_capacity(rec_len as usize);
         buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
@@ -1131,6 +1143,7 @@ impl DiskCache {
                 {
                     state.sync_now();
                 }
+                true
             }
             Err(e) => {
                 if !state.write_error_logged {
@@ -1138,6 +1151,7 @@ impl DiskCache {
                     state.write_error_logged = true;
                 }
                 *guard = None;
+                false
             }
         }
     }

@@ -54,6 +54,9 @@
     <string name="setting_perf_log">Telemetrie-Log: %1$s</string>
     <string name="setting_jit_compat">JIT-Kompatibilitätsmodus: %1$s</string>
     <string name="setting_jit_precompile">JIT-Vorkompilierung (Laden): %1$s</string>
+    <string name="setting_jit_precompile_all">Alles vorkompilieren (.pdata): %1$s</string>
+    <string name="status_jit_precompile_all_armed">Vollständige Vorkompilierung für den nächsten Start aktiviert. Sie wird sitzungsübergreifend auf den Effizienz-Kernen fortgesetzt und kann Dutzende Minuten dauern; Fortschritt steht im Log/Diagnosebereich. Erneut tippen zum Abbrechen.</string>
+    <string name="status_jit_precompile_all_cancelled">Vollständige Vorkompilierung abgebrochen. Bereits kompilierte Funktionen bleiben im JIT-Cache.</string>
     <string name="setting_res_idx_fix">Auflösungsindex-Fix: %1$s</string>
     <string name="status_clear_confirm">Nochmal tippen, um den %1$s-Cache zu leeren. Das erzwingt Neukompilierung beim nächsten Start.</string>
     <string name="setting_cpu_cores">CPU-Kerne: %1$s</string>
@@ -128,4 +131,13 @@
     <string name="imp_zip_bad_local">Defekter ZIP-Local-Header für %1$s</string>
     <string name="imp_zip_bad_method">Nicht unterstützte ZIP-Kompression (%1$d) für %2$s</string>
     <string name="imp_write_failed">kann nicht schreiben: %1$s</string>
+    <string name="back_again_to_close">Erneut Zurück drücken, um das Spiel zu schließen</string>
+    <string name="quick_exit_to_launcher">Zum Launcher beenden</string>
+    <string name="quick_exit_confirm">Erneut tippen, um zum Launcher zu beenden</string>
+    <string name="loading_starting">Startet…</string>
+    <string name="loading_vulkan">Vulkan / DXVK wird gestartet…</string>
+    <string name="loading_mapping">Ausführbare Datei wird zugeordnet…</string>
+    <string name="loading_jit">JIT-Funktionen werden vorkompiliert (%1$d / %2$d)…</string>
+    <string name="loading_game">Spiel wird gestartet…</string>
+    <string name="loading_elapsed">Verstrichen: %1$s</string>
 </resources>
