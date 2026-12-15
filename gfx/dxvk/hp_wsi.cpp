@@ -244,7 +244,7 @@ void resizeWindow(HWND window, DxvkWindowState*, uint32_t w, uint32_t h) {
     if (g_screen_fixed && (w > g_screen_w || h > g_screen_h)) {
         uint32_t cw = w > g_screen_w ? g_screen_w : w;
         uint32_t ch = h > g_screen_h ? g_screen_h : h;
-        std::fprintf(std::stderr, "[wsi] surface resize %ux%u capped to %ux%u (hp)\n", w, h, cw, ch);
+        std::fprintf(stderr, "[wsi] surface resize %ux%u capped to %ux%u (hp)\n", w, h, cw, ch);
         w = cw; h = ch;
     }
     if (g_window && window && ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0) == 0) { g_buf_w = w; g_buf_h = h; }
