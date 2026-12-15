@@ -1998,6 +1998,7 @@ replace("src/dxvk/dxvk_context.cpp",
 DSFS = "src/dxgi/dxgi_swapchain.cpp"
 replace(DSFS, 'extern "C" uint64_t w64_qpc(void);',
         'extern "C" uint64_t w64_qpc(void);\n'
+        'extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h);   /* hp: gfx/dxvk/hp_wsi.cpp */\n'
         'namespace { int g_hp_pretend_fs = 0; }   /* hp: full screen belongs to the Android surface */')
 replace(DSFS, "    if (pFullscreen != nullptr)\n      *pFullscreen = !m_descFs.Windowed;",
         "    if (pFullscreen != nullptr)\n      *pFullscreen = g_hp_pretend_fs ? TRUE : !m_descFs.Windowed;")
@@ -2019,6 +2020,66 @@ replace(DSFS,
         "    Logger::info(str::format(\"DXGI: SetFullscreenState(\", Fullscreen, \") kept windowed (hp)\"));\n"
         "    return S_OK;")
 
+
+
+# ---- Android: the whole chain is capped at the launcher resolution ---------
+# Capping the back buffer alone put a 960x432 back buffer under a 1920x1080 swap chain and
+# present spent 335-400 ms a frame resolving it until the device was lost. The swap chain
+# and the Android surface are pinned to the same size first, then the back buffer, so there
+# is nothing to stretch anywhere.
+replace(DSFS,
+        "    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);\n"
+        "    m_desc.Width  = Width;\n"
+        "    m_desc.Height = Height;\n",
+        "    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);\n"
+        "    m_desc.Width  = Width;\n"
+        "    m_desc.Height = Height;\n"
+        "\n"
+        "    if (m_desc.Width && m_desc.Height) {\n"
+        "      uint32_t cw = m_desc.Width, ch = m_desc.Height;\n"
+        "      hp_wsi_clamp_size(&cw, &ch);\n"
+        "      if (cw != m_desc.Width || ch != m_desc.Height) {\n"
+        "        Logger::info(str::format(\"DXGI: ResizeBuffers \", m_desc.Width, \"x\", m_desc.Height,\n"
+        "                                 \" clamped to \", cw, \"x\", ch, \" (hp)\"));\n"
+        "        m_desc.Width = cw; m_desc.Height = ch;\n"
+        "      }\n"
+        "    }\n")
+
+replace("src/d3d11/d3d11_swapchain.cpp",
+        '#include "d3d11_swapchain.h"\n',
+        '#include "d3d11_swapchain.h"\n\n'
+        'extern \"C\" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h);   /* hp: gfx/dxvk/hp_wsi.cpp */\n', 1)
+replace("src/d3d11/d3d11_swapchain.cpp",
+        "    m_frameLatencyCap(pDevice->GetOptions()->maxFrameLatency) {\n"
+        "    CreateFrameLatencyEvent();\n",
+        "    m_frameLatencyCap(pDevice->GetOptions()->maxFrameLatency) {\n"
+        "    if (m_desc.Width && m_desc.Height) {\n"
+        "      uint32_t cw = m_desc.Width, ch = m_desc.Height;\n"
+        "      hp_wsi_clamp_size(&cw, &ch);\n"
+        "      if (cw != m_desc.Width || ch != m_desc.Height) {\n"
+        "        Logger::info(str::format(\"D3D11: swap chain \", m_desc.Width, \"x\", m_desc.Height,\n"
+        "                                 \" clamped to \", cw, \"x\", ch, \" (hp)\"));\n"
+        "        m_desc.Width = cw; m_desc.Height = ch;\n"
+        "      }\n"
+        "    }\n"
+        "    CreateFrameLatencyEvent();\n")
+
+# the swap chain and the surface follow the same size
+replace("src/vulkan/vulkan_presenter.cpp",
+        "namespace dxvk::vk {",
+        'extern \"C\" void hp_wsi_pin_surface(void);   /* hp: gfx/dxvk/hp_wsi.cpp */\n\n'
+        "namespace dxvk::vk {")
+replace("src/vulkan/vulkan_presenter.cpp",
+        "  VkResult Presenter::recreateSwapChain(const PresenterDesc& desc) {\n"
+        "    if (m_swapchain)\n"
+        "      destroySwapchain();\n",
+        "  VkResult Presenter::recreateSwapChain(const PresenterDesc& desc) {\n"
+        "    if (m_swapchain)\n"
+        "      destroySwapchain();\n"
+        "\n"
+        "    /* hp: pin the Android surface to the session size before the caps query, so the\n"
+        "     * swap chain images come out at the same size as the guest back buffer. */\n"
+        "    hp_wsi_pin_surface();\n")
 
 (args.output / "version.h").write_text('#define DXVK_VERSION "native-1.9.2b-re2-android"\n')
 (args.output / "PINNED_REVISION").write_text(PIN + "\n")
