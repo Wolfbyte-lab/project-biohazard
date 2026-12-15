@@ -42,11 +42,6 @@ fi
 if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
   cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
 fi
-# Bundled PanVK faux123 (Mali), same packaging as Turnip: jniLibs .so loaded
-# via adrenotools/ICD from the native lib dir; no extraction step needed.
-if [ -f "$ROOT/third_party/panvk/libvulkan_panfrost.so" ]; then
-  cp "$ROOT/third_party/panvk/libvulkan_panfrost.so" "$J/libvulkan_panfrost.so"
-fi
 # The FristOneRR Vulkan wrapper was removed in 0.4.4 (its .so never loaded
 # inside this APK). Drop any stale copy a pre-0.4.4 local build left in
 # jniLibs so it can never be packaged again.

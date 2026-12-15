@@ -18,8 +18,6 @@
 #include <link.h>
 #include <pthread.h>
 #ifdef __ANDROID__
-#include <errno.h>
-#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include "../../gfx/hp_dxvk_api.h"
@@ -56,82 +54,11 @@ static pfn_adpf_update g_adpf_update = NULL;
 static pfn_adpf_report g_adpf_report = NULL;
 static int64_t g_adpf_target_ns = 0;
 
-/* Perf-core affinity for the present thread. Present is called synchronously
- * from the guest render thread through the JIT dispatcher, so this one thread
- * is both the DXGI presenter and the dispatcher hot path. On big.LITTLE SoCs
- * (G99: 2x A76 + 6x A55) the scheduler can park it on an A55; pin it to the
- * max-capacity cluster (>=75% of max cpu_capacity, so Gold+Prime both count)
- * intersected with the mask Android already allows. Never pin to a single
- * core (DXVK CS/submit contention) and never on homogeneous SoCs.
- * W64_NCPU (launcher cpu=6) only changes the reported CPU count for the
- * guest job graph; it is not an affinity mask and stays untouched.
- * Kill-switch: RE2_PERF_AFFINITY=0. Best effort: any failure keeps the
- * default mask and only logs. */
-static void pin_present_thread_perf_cores(void)
-{
-    const char *en = getenv("RE2_PERF_AFFINITY");
-    if (en && *en && atoi(en) == 0) {
-        w64_log("[affinity] disabled via RE2_PERF_AFFINITY=0");
-        return;
-    }
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online < 2 || online > 64) return;
-    uint64_t caps[64] = { 0 }, max_cap = 0;
-    int have = 0;
-    for (long i = 0; i < online; i++) {
-        char p[128];
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpu_capacity", i);
-        FILE *f = fopen(p, "r");
-        if (!f) continue;
-        unsigned long long v = 0;
-        if (fscanf(f, "%llu", &v) == 1 && v > 0) {
-            caps[i] = v;
-            if (v > max_cap) max_cap = v;
-            have++;
-        }
-        fclose(f);
-    }
-    if (have != (int)online || max_cap == 0) {
-        w64_log("[affinity] cpu_capacity unavailable (%d/%ld), keeping default mask", have, online);
-        return;
-    }
-    cpu_set_t cur, perf;
-    CPU_ZERO(&cur);
-    CPU_ZERO(&perf);
-    if (sched_getaffinity(0, sizeof cur, &cur) != 0) {
-        w64_log("[affinity] sched_getaffinity failed errno=%d, keeping default mask", errno);
-        return;
-    }
-    int perf_n = 0;
-    for (long i = 0; i < online; i++) {
-        if (caps[i] * 4 >= max_cap * 3 && CPU_ISSET(i, &cur)) {
-            CPU_SET(i, &perf);
-            perf_n++;
-        }
-    }
-    if (perf_n < 2 || perf_n >= (int)online) {
-        w64_log("[affinity] perf cluster %d/%ld cores, not pinning", perf_n, online);
-        return;
-    }
-    if (sched_setaffinity(0, sizeof perf, &perf) != 0) {
-        w64_log("[affinity] sched_setaffinity failed errno=%d, keeping default mask", errno);
-        return;
-    }
-    char mask[80];
-    int off = 0;
-    for (long i = 0; i < online && off < (int)sizeof mask - 4; i++)
-        if (CPU_ISSET(i, &perf))
-            off += snprintf(mask + off, sizeof mask - off, "%s%ld", off ? "," : "", i);
-    w64_log("[affinity] present/dispatcher thread pinned to perf cores [%s] of %ld (RE2_PERF_AFFINITY=0 disables)",
-            mask, online);
-}
-
 static void host_adpf_report_frame(int64_t actual_ns, int64_t target_ns)
 {
     if (actual_ns <= 0 || target_ns <= 0) return;
     if (__builtin_expect(!g_adpf_init, 0)) {
         g_adpf_init = 1;
-        pin_present_thread_perf_cores();
         const char *en = getenv("RE2_ADPF");
         if (en && *en && atoi(en) == 0) {
             w64_log("[adpf] disabled via RE2_ADPF=0");
@@ -402,49 +329,6 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-/* Resize lock (OPT-IN, default OFF since 0.4.9 regression report): the engine
- * creates the swapchain at its internal 1920x1080 enum value and
- * ResizeBuffers alternates 1920x1080 <-> launcher size during
- * boot/transitions, ENDING at 1920x1080 in the 2026-12-15 logs where the
- * image filled the screen. Pinning every 1920x1080 to the launcher size
- * changed that final buffer size and the small-image bug returned on the
- * owner's phone, so the pin is no longer default: only HP_RESIZE_LOCK=1
- * enables it. Default path is byte-for-byte the pre-0.4.9 behaviour. */
-static int g_resize_lock_state;
-static uint32_t g_resize_lock_w, g_resize_lock_h;
-static void resize_lock_init(void)
-{
-    const char *fix = getenv("HP_RES_IDX_FIX");
-    const char *lock = getenv("HP_RESIZE_LOCK");
-    const char *rs = getenv("W64_RENDER_SIZE");
-    int wtmp = 0, htmp = 0;
-    if ((!fix || atoi(fix) != 0) && (lock && atoi(lock) != 0) &&
-        rs && sscanf(rs, "%dx%d", &wtmp, &htmp) == 2 && wtmp > 0 && htmp > 0 &&
-        !(wtmp == 1920 && htmp == 1080)) {
-        g_resize_lock_w = (uint32_t)wtmp; g_resize_lock_h = (uint32_t)htmp;
-        g_resize_lock_state = 1;
-        w64_log("[resdiag] resize lock on (opt-in): pinning swapchain to %ux%u",
-                g_resize_lock_w, g_resize_lock_h);
-    }
-}
-static int resize_lock_size(uint32_t *w, uint32_t *h)
-{
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, resize_lock_init);
-    if (!g_resize_lock_state) return 0;
-    *w = g_resize_lock_w; *h = g_resize_lock_h;
-    return 1;
-}
-/* Dedupe pin logs: first pin + one summary per 100 (engine may retry the
- * 1920x1080 resize every transition; per-call logging would spam/flush). */
-static void resize_pin_log(const char *what, uint32_t lw, uint32_t lh)
-{
-    static int pin_count;
-    int n = __atomic_fetch_add(&pin_count, 1, __ATOMIC_RELAXED) + 1;
-    if (n == 1 || n % 100 == 0)
-        w64_log("[resdiag] %s pinned 1920x1080 -> %ux%u (pin #%d)", what, lw, lh, n);
-}
-
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16]/xmm[16]
  * (NK_REG4, NK_REG8, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD),
  * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls. */
@@ -558,48 +442,19 @@ void w64_native_call(CPU *c, uint64_t fn)
     case NK_PRESENT1:
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
-    case NK_CREATE_SC: {        /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
-        uint32_t w = rd32(A(2)), h = rd32(A(2) + 4), lw, lh;
+    case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
-                w, h, rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
+                rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
                 (unsigned long long)rd64(A(2) + 48));
-        if (w == 1920 && h == 1080 && resize_lock_size(&lw, &lh)) {
-            resize_pin_log("CreateSwapChain", lw, lh);
-            *(uint32_t *)(uintptr_t)A(2) = lw;
-            *(uint32_t *)(uintptr_t)(A(2) + 4) = lh;
-            c->rax = ((ncall_t)(uintptr_t)fn)(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8), A(9), A(10), A(11), A(12), A(13));
-            *(uint32_t *)(uintptr_t)A(2) = w;
-            *(uint32_t *)(uintptr_t)(A(2) + 4) = h;
-            break;
-        }
         goto generic;
-    }
-    case NK_CREATE_SC_HWND: {   /* (this, device, hwnd, DXGI_SWAP_CHAIN_DESC1*, fullscreen desc*, output, out) */
-        uint32_t w = rd32(A(3)), h = rd32(A(3) + 4), lw, lh;
+    case NK_CREATE_SC_HWND:     /* (this, device, hwnd, DXGI_SWAP_CHAIN_DESC1*, fullscreen desc*, output, out) */
         w64_log("[dxgi] CreateSwapChainForHwnd %#llx: %ux%u fmt %u, %u buffers, scaling %u, effect %u, flags %#x, fullscreen desc %s windowed %u",
-                (unsigned long long)A(2), w, h, rd32(A(3) + 8), rd32(A(3) + 24), rd32(A(3) + 28),
+                (unsigned long long)A(2), rd32(A(3)), rd32(A(3) + 4), rd32(A(3) + 8), rd32(A(3) + 24), rd32(A(3) + 28),
                 rd32(A(3) + 32), rd32(A(3) + 40), A(4) ? "yes" : "no", A(4) ? rd32(A(4) + 16) : 1);
-        if (w == 1920 && h == 1080 && resize_lock_size(&lw, &lh)) {
-            resize_pin_log("CreateSwapChainForHwnd", lw, lh);
-            *(uint32_t *)(uintptr_t)A(3) = lw;
-            *(uint32_t *)(uintptr_t)(A(3) + 4) = lh;
-            c->rax = ((ncall_t)(uintptr_t)fn)(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8), A(9), A(10), A(11), A(12), A(13));
-            *(uint32_t *)(uintptr_t)A(3) = w;
-            *(uint32_t *)(uintptr_t)(A(3) + 4) = h;
-            break;
-        }
         goto generic;
-    }
-    case NK_RESIZE_BUFFERS: {   /* (this, count, w, h, fmt, flags) */
-        uint32_t w = AU(2), h = AU(3), lw, lh;
-        if (w == 1920 && h == 1080 && resize_lock_size(&lw, &lh)) {
-            resize_pin_log("ResizeBuffers", lw, lh);
-            c->rax = ((ncall_t)(uintptr_t)fn)(A(0), A(1), lw, lh, A(4), A(5), A(6), A(7), A(8), A(9), A(10), A(11), A(12), A(13));
-            break;
-        }
-        w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x) applied", AU(1), w, h, AU(4), AU(5));
+    case NK_RESIZE_BUFFERS:     /* (this, count, w, h, fmt, flags) */
+        w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x)", AU(1), AU(2), AU(3), AU(4), AU(5));
         goto generic;
-    }
     case NK_RESIZE_TARGET: {    /* (this, DXGI_MODE_DESC*) w0 h4 refreshNum8 den12 fmt16 scanline20 scaling24 */
         static uint32_t last_w, last_h, last_fmt;
         uint32_t w = rd32(A(1)), h = rd32(A(1) + 4), fmt = rd32(A(1) + 16);

@@ -4,8 +4,6 @@
     <string name="subtitle_lazy">Clean-Room Lazy JIT for Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy JIT Fallback for Android (v%1$s)</string>
     <string name="btn_play">Play</string>
-    <string name="btn_mali_preset">Mali-G57 Preset (Recommended)</string>
-    <string name="status_mali_preset_applied">Mali-G57 preset applied: Low · 540p · 30 FPS · Interlaced · DXVK 1.10.3-async · VRAM 2048 MB. Driver set to Auto (bundled/imported PanVK on Mali).</string>
     <string name="btn_import_folder">Choose Folder</string>
     <string name="btn_import_pack">Choose Data Pack (ZIP)</string>
     <string name="btn_cancel">Cancel</string>
@@ -31,7 +29,7 @@
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>
-    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · PanVK on Mali, bundled or imported)</string>
+    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · PanVK on Mali if imported)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warning: the custom Vulkan driver failed to load last launch; System Vulkan was used instead. Details: %1$s</string>
     <string name="drv_turnip">Bundled Turnip</string>

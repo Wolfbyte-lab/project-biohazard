@@ -66,7 +66,7 @@ public class Launcher extends Activity {
 
     private TextView status, helpView;
     private ProgressBar bar;
-    private Button play, importBtn, packBtn, cancelBtn, maliPresetBtn;
+    private Button play, importBtn, packBtn, cancelBtn;
     private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
     private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, jitPrecompileBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
@@ -319,35 +319,6 @@ public class Launcher extends Activity {
         else if (rumble == 2) rStr = R.string.rumble_phone;
         else if (rumble == 0) rStr = R.string.rumble_off;
         rumbleBtn.setText(getString(R.string.setting_rumble, getString(rStr)));
-    }
-
-    /** One-tap Mali-G57 profile: DXVK 1.10.3-async (owner's Mali focus), Low,
-     * 540p/full, Interlaced on, 30 FPS cap (ADPF 33.33 ms target), shader
-     * threads 2, VRAM 2048, TBDR-safe, JIT precompile on, Compat off,
-     * Resolution Index Fix on, driver Auto (imported PanVK wins, else the
-     * bundled PanVK faux123 on Mali). Touch/rumble/HUD prefs are left alone. */
-    private void applyMaliPreset() {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        p.edit()
-                .putString(PREF_PRESET, "low")
-                .putString(PREF_RES, "540")
-                .putString(PREF_ASPECT, "full")
-                .putInt(PREF_FPS, 30)
-                .putString(PREF_INTERLACED, "on")
-                .putString(PREF_DXVK_VER, "1.10.3-async")
-                .putString(PREF_DXVK_ASYNC, "gpl_async")
-                .putString(PREF_SHADER_THREADS, "2")
-                .putString(PREF_VRAM_MB, "2048")
-                .putString(PREF_CPU_CORES, "6")
-                .putInt(PREF_FRAME_QUEUE, 1)
-                .putBoolean(PREF_TBDR_SAFE, true)
-                .putBoolean(PREF_JIT_COMPAT, false)
-                .putBoolean(PREF_JIT_PRECOMPILE, true)
-                .putBoolean(PREF_RES_IDX_FIX, true)
-                .putString(VulkanDriverManager.PREF_DRIVER_MODE, "auto")
-                .apply();
-        updateSettingButtons();
-        status.setText(R.string.status_mali_preset_applied);
     }
 
     private void cycleDriver() {
@@ -672,18 +643,6 @@ public class Launcher extends Activity {
         row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f));
         row.addView(cancelBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         col.addView(row);
-
-        /* One-tap Mali-G57 preset (owner request 2026-12-15): applies the proven
-         * Mali profile in a single tap. Only this button overwrites settings;
-         * every individual toggle below stays manually adjustable afterwards. */
-        maliPresetBtn = new Button(this);
-        maliPresetBtn.setText(R.string.btn_mali_preset);
-        maliPresetBtn.setOnClickListener(v -> applyMaliPreset());
-        LinearLayout maliRow = new LinearLayout(this);
-        maliRow.setOrientation(LinearLayout.HORIZONTAL);
-        maliRow.setPadding(0, dp(6), 0, 0);
-        maliRow.addView(maliPresetBtn, wp);
-        col.addView(maliRow);
 
         LinearLayout settingsRow1 = new LinearLayout(this);
         settingsRow1.setOrientation(LinearLayout.HORIZONTAL);

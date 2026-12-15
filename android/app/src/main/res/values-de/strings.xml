@@ -4,8 +4,6 @@
     <string name="subtitle_lazy">Clean-Room Lazy JIT für Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy-JIT-Fallback für Android (v%1$s)</string>
     <string name="btn_play">Spielen</string>
-    <string name="btn_mali_preset">Mali-G57-Preset (Empfohlen)</string>
-    <string name="status_mali_preset_applied">Mali-G57-Preset angewendet: Niedrig · 540p · 30 FPS · Interlaced · DXVK 1.10.3-async · VRAM 2048 MB. Treiber auf Auto (gebündelter/importierter PanVK auf Mali).</string>
     <string name="btn_import_folder">Ordner wählen</string>
     <string name="btn_import_pack">Datenpaket (ZIP) wählen</string>
     <string name="btn_cancel">Abbrechen</string>
@@ -31,7 +29,7 @@
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>
-    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · PanVK auf Mali, gebündelt oder importiert)</string>
+    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · PanVK auf Mali, falls importiert)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
     <string name="drv_turnip">Gebündeltes Turnip</string>

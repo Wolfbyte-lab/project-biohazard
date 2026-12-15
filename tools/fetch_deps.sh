@@ -7,8 +7,6 @@
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
-#   - PanVK faux123 universal v2.0.0 (MIT, Mali Vulkan driver; library
-#     sha256 pinned below and verified after extraction)
 #   - stb (public domain): stb_vorbis.c, needed by runtime/src/vorbis.c
 #     (upstream only worked because the author's local third_party had it;
 #     fetch_deps never fetched it, so a fresh build failed at 4/7)
@@ -110,44 +108,6 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
     echo "warning: could not fetch Turnip ZIP; building without bundled Turnip"
   fi
   rm -f "$TMPZIP"
-fi
-
-# PanVK faux123 universal v2.0.0 (Mesa PanVK + faux123 patches, MIT licensed
-# per the upstream repo README/LICENSE). Bundled so Mali phones run without a
-# manual driver import; an imported driver still wins at runtime. The
-# extracted library sha256 is pinned to the value published in the v2.0.0
-# release notes and verified here -- a mismatch deletes the file and the
-# build proceeds without the bundled driver (never ship unverified bytes).
-PANVK_LIB_SHA256=31fdc15e5a8becd21e813bcd363eec4fcb50efc7f9df957149b696e72a6b15ba
-# Verify the pinned sha256 whenever the library exists -- including a
-# cached third_party from a previous run, which must never ship unverified
-# just because it was already on disk. Returns 0 only on exact match.
-panvk_sha256_ok() {
-  [ -f panvk/libvulkan_panfrost.so ] || return 1
-  GOT=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' panvk/libvulkan_panfrost.so 2>/dev/null) || GOT=""
-  [ "$GOT" = "$PANVK_LIB_SHA256" ]
-}
-fetch_panvk() {
-  echo "fetch PanVK faux123 universal v2.0.0"
-  mkdir -p panvk
-  TMPZIP=$(mktemp /tmp/panvk.XXXXXX.zip)
-  if curl -fsSL -o "$TMPZIP" "https://github.com/faux123/panvk-faux123-driver-ace/releases/download/v2.0.0/panvk_faux123_universal_v2.0.0.adpkg.zip"; then
-    python3 -c 'import zipfile, sys; z=zipfile.ZipFile(sys.argv[1]); n=[x for x in z.namelist() if x.endswith("libvulkan_panfrost.so")][0]; open(sys.argv[2],"wb").write(z.read(n))' "$TMPZIP" panvk/libvulkan_panfrost.so || rm -f panvk/libvulkan_panfrost.so
-  else
-    echo "warning: could not fetch PanVK ZIP; building without bundled PanVK"
-  fi
-  rm -f "$TMPZIP"
-}
-if [ -f panvk/libvulkan_panfrost.so ] && ! panvk_sha256_ok; then
-  echo "warning: cached PanVK sha256 mismatch; deleting and refetching"
-  rm -f panvk/libvulkan_panfrost.so
-fi
-if [ ! -f panvk/libvulkan_panfrost.so ]; then
-  fetch_panvk
-  if [ -f panvk/libvulkan_panfrost.so ] && ! panvk_sha256_ok; then
-    echo "warning: PanVK sha256 mismatch; building without bundled PanVK"
-    rm -f panvk/libvulkan_panfrost.so
-  fi
 fi
 
 # stb has no tag: pin the exact commit CI builds today (HEAD on 2026-12-10,
