@@ -551,8 +551,9 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     int auto_il = (low_ram && sw >= 1600);
     int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (auto_il ? 1 : 0);
     char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d\n",
-             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod);
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s\n",
+             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod,
+             fs_on ? "fs" : "bl");
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
@@ -561,6 +562,12 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     }
     if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
 
+    /* Fullscreen by default: the game's own fullscreen path lays the picture out on the panel,
+     * which borderless does not. The display mode list holds only the launcher resolution, so
+     * fullscreen cannot raise the render size. W64_WINDOW_MODE=windowed asks for borderless. */
+    const char *wm_env = getenv("W64_WINDOW_MODE");
+    int fs_on = !(wm_env && strcmp(wm_env, "windowed") == 0);
+    if (fs_on) setenv("W64_KEEP_WINDOWMODE", "1", 1);
     int res_idx = 0;
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
@@ -598,8 +605,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "ImageQualityRate=1\r\n"
         "Fov=40\r\n"
         "FullScreenDisplayMode=%d\r\n"
-        "FullScreenMode=false\r\n"
-        "WindowMode=Borderless\r\n"
+        "FullScreenMode=%s\r\n"
+        "WindowMode=%s\r\n"
         "VSync=false\r\n"
         "FramerateSetting=VARIABLE\r\n"
         "AntiAliasing=%s\r\n"
@@ -625,11 +632,12 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "[Display]\r\n"
         "HDRMode=0\r\n",
         rmethod ? "Interlaced" : "Normal",
-        res_idx, aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
+        res_idx, fs_on ? "true" : "false", fs_on ? "FullScreen" : "Borderless", aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
+    w64_log("[android] wrote re7_config.ini (DX11 %s %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
+            fs_on ? "FullScreen" : "Borderless",
             sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram);
 }
 
