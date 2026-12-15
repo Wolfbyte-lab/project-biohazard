@@ -313,18 +313,17 @@ public class Re7Activity extends SDLActivity {
                 else if (sw == 800) sh = 600;
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
-            /* The surface is the view, not the render size. A fixed-size surface is placed
-             * 1:1 at the view origin instead of being scaled up, which is why a 1280x576
-             * surface showed as a quarter-screen picture. The game renders at sw x sh and
-             * the blit into the surface does the upscale. */
             mDispW = dispW; mDispH = dispH;
-            mSurface.getHolder().setFixedSize(viewW, viewH);
-            /* hp: force the SurfaceView itself to the display size, and log what the compositor
-             * really has (view, surface frame, parent layout, screen position). A surface whose
-             * buffer is the panel but which is displayed smaller shows up here. */
+            /* hp: the surface is the RENDER size and the view stays MATCH_PARENT, so the compositor
+             * scales the small buffer up to the panel (the configuration that showed a full picture
+             * in the build he played) while the guest still draws at sw x sh. */
+            mSurface.getHolder().setFixedSize(sw, sh);
+            /* hp: the view stays MATCH_PARENT and the buffer is the render size; these lines say
+             * what the compositor really has, so the placement is read from numbers, not guessed. */
             final int fDispW = dispW, fDispH = dispH;
             try {
-                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(dispW, dispH));
+                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 mSurface.post(new Runnable() {
                     @Override public void run() { logSurfaceInfo("after-layout", fDispW, fDispH); }
                 });
@@ -332,8 +331,10 @@ public class Re7Activity extends SDLActivity {
                     @Override public void run() { logSurfaceInfo("t+3s", fDispW, fDispH); }
                 }, 3000);
             } catch (Throwable t0) { nativeLog("surface log setup failed: " + t0); }
+            nativeLog("sizes: render " + sw + "x" + sh + " surface " + sw + "x" + sh
+                    + " view MATCH_PARENT of " + viewW + "x" + viewH + " display " + dispW + "x" + dispH);
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
-            nativeSetenv("W64_SURFACE_SIZE", viewW + "x" + viewH);
+            nativeSetenv("W64_SURFACE_SIZE", sw + "x" + sh);
         }
     }
 
@@ -367,8 +368,9 @@ public class Re7Activity extends SDLActivity {
         try {
             if (mSurface.getWidth() != mDispW || mSurface.getHeight() != mDispH) {
                 nativeLog("surface re-apply: view was " + mSurface.getWidth() + "x" + mSurface.getHeight()
-                        + ", forcing " + mDispW + "x" + mDispH);
-                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(mDispW, mDispH));
+                        + ", forcing MATCH_PARENT of " + mDispW + "x" + mDispH);
+                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 mSurface.requestLayout();
             }
         } catch (Throwable t) { nativeLog("surface re-apply failed: " + t); }
