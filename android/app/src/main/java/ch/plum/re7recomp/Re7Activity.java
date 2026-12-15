@@ -189,7 +189,7 @@ public class Re7Activity extends SDLActivity {
         boolean tbdrSafe = (in != null && in.hasExtra("tbdr_safe")) ? in.getBooleanExtra("tbdr_safe", true) : prefs.getBoolean(Launcher.PREF_TBDR_SAFE, true);
         String dxvkVer = (in != null && in.hasExtra("dxvk_ver")) ? in.getStringExtra("dxvk_ver") : prefs.getString(Launcher.PREF_DXVK_VER, "1.9.2");
         String dxvkAsync = (in != null && in.hasExtra("dxvk_async")) ? in.getStringExtra("dxvk_async") : prefs.getString(Launcher.PREF_DXVK_ASYNC, "gpl_async");
-        String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, "auto");
+        String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, "2048");
         int rumbleMode = (in != null && in.hasExtra("rumble_mode")) ? in.getIntExtra("rumble_mode", 3) : prefs.getInt(Launcher.PREF_RUMBLE, 3);
         float mouseSens = (in != null && in.hasExtra("mouse_sens")) ? in.getFloatExtra("mouse_sens", 1.0f) : prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
 

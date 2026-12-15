@@ -58,7 +58,7 @@ public class Launcher extends Activity {
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
-    static final String PREF_VRAM_MB = "vram_mb";             // auto | 2048 | 3072 | 4096 | 6144
+    static final String PREF_VRAM_MB = "vram_mb";             // auto | 2048 | 3072 | 4096 | 6144; first-run default 2048 (0.4.7 Mali), saved value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
@@ -305,7 +305,7 @@ public class Launcher extends Activity {
         else if ("off".equals(asyncMode)) aStr = R.string.async_off;
         asyncBtn.setText(getString(R.string.setting_async, getString(aStr)));
 
-        String vram = p.getString(PREF_VRAM_MB, "auto");
+        String vram = p.getString(PREF_VRAM_MB, "2048");
         int vStr = R.string.vram_auto;
         if ("2048".equals(vram)) vStr = R.string.vram_2g;
         else if ("3072".equals(vram)) vStr = R.string.vram_3g;
@@ -409,7 +409,7 @@ public class Launcher extends Activity {
           .append(" tbdrSafe=").append(p.getBoolean(PREF_TBDR_SAFE, true))
           .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
-          .append(" vram=").append(p.getString(PREF_VRAM_MB, "auto"))
+          .append(" vram=").append(p.getString(PREF_VRAM_MB, "2048"))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
           .append(" fps=").append(p.getInt(PREF_FPS, defaultFps()))
@@ -851,7 +851,7 @@ public class Launcher extends Activity {
         vramBtn = new Button(this);
         vramBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_VRAM_MB, "auto");
+            String cur = p.getString(PREF_VRAM_MB, "2048");
             String next = "auto".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
                     : "3072".equals(cur) ? "4096" : "4096".equals(cur) ? "6144" : "auto";
             p.edit().putString(PREF_VRAM_MB, next).apply();
@@ -1062,7 +1062,7 @@ public class Launcher extends Activity {
         String overrideDxvk = getIntent() != null ? getIntent().getStringExtra("dxvk_ver") : null;
         i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
-        i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, "auto"));
+        i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, "2048"));
         i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
         i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);

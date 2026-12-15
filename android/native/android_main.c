@@ -577,12 +577,19 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     int is_low = (preset && strcmp(preset, "low") == 0);
     int is_high = (preset && strcmp(preset, "high") == 0);
     const char *il_env = getenv("HP_RE2_INTERLACED");
-    /* Never auto-enable Interlaced on Low (checkerboard rendering corrupts textures without TAA);
-     * only enable Interlaced when explicitly requested or on low-RAM >= 900p. */
-    int auto_il = (low_ram && sw >= 1600);
-    int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (auto_il ? 1 : 0);
+    /* 0.4.7 Mali defaults (low-RAM devices, e.g. Mali-G57): Interlaced on by
+     * default, ImageQualityRate 0.7, AO/SSSS/Bloom/LensFlare off (below).
+     * An explicit launcher choice always wins: HP_RE2_INTERLACED=0 keeps
+     * Normal, and the High preset keeps its full effect set. Interlaced
+     * forces FXAA+TAA below (checkerboard needs TAA to reconstruct). */
+    int mali_defaults = (low_ram && !is_high);
+    int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (mali_defaults ? 1 : 0);
+    const char *iqr = mali_defaults ? "0.7" : "1";
     char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d\n",
+    /* :mali1 suffix forces a one-time reseed on existing installs so the new
+     * defaults actually land; after that the signature matches and the
+     * config is preserved (never rewritten per boot). */
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:mali1\n",
              preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
@@ -678,6 +685,12 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         tex = low_ram ? "STANDARD" : "HIGH"; samp = "Anisotropic16"; mesh = "HIGH"; aa = "FXAA+TAA";
         shd = "HIGH"; ao = "HBAO+"; ssr = "ON"; ssss = "ON"; bloom = "true"; flare = "true"; dof = "true";
     }
+    if (mali_defaults) {
+        /* Heavy fragment-shader effects off on Mali/low-RAM (verified seed keys).
+         * No verified INI key for Volumetric Lighting exists in this seed, so
+         * EffectVolume is left as-is rather than inventing a key. */
+        ao = "NONE"; ssss = "OFF"; bloom = "false"; flare = "false";
+    }
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
         aa = "FXAA+TAA";
@@ -689,7 +702,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "[RenderConfig]\r\n"
         "FovHackEnable=false\r\n"
         "RenderingMethod=%s\r\n"
-        "ImageQualityRate=1\r\n"
+        "ImageQualityRate=%s\r\n"
         "Fov=40\r\n"
         "FullScreenDisplayMode=%d\r\n"
         "FullScreenMode=false\r\n"
@@ -718,13 +731,13 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "PlayerFOV=4\r\n"
         "[Display]\r\n"
         "HDRMode=0\r\n",
-        rmethod ? "Interlaced" : "Normal",
+        rmethod ? "Interlaced" : "Normal", iqr,
         res_idx, aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram, res_idx, n_modes);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, mali_defaults, tex, low_ram, res_idx, n_modes);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
