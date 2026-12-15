@@ -81,6 +81,17 @@ jobs:
           cat out/SHA256SUMS.txt
           echo "signing keystore sha256: $(sha256sum work/release.keystore | cut -d' ' -f1)"
 
+      - name: Verify the dxvk library contains the port hooks
+        run: |
+          set -e
+          LIB=android/app/src/main/jniLibs/arm64-v8a/libhp_dxvk_192.so
+          test -f "$LIB" || { echo "integrity: $LIB not found" >&2; exit 1; }
+          miss=0
+          for s in hp_native_fix_sc_desc hp_wsi_render_size "CreateSwapChain desc"; do
+            if grep -qa -- "$s" "$LIB"; then echo "integrity: ok  $s"; else echo "integrity: MISSING  $s" >&2; miss=1; fi
+          done
+          if [ "$miss" != "0" ]; then echo "integrity: the dxvk library is stale - refusing to publish" >&2; exit 1; fi
+
       - name: Upload Lazy JIT APK artifact
         uses: actions/upload-artifact@v4
         with:
