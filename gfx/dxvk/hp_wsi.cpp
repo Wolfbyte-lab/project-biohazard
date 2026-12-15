@@ -111,10 +111,6 @@ void hp_wsi_set_hz(uint32_t hz) {
  * presenter. */
 /* The size the guest is clamped to: the launcher's render resolution. DXVK asks for this when it
  * has to clamp a viewport but no render target is bound yet. */
-/* The size the guest currently believes the display is: user32 keeps it, and ChangeDisplaySettings
- * moves it when the guest picks a mode. The launcher resolution stays the ceiling in g_screen_w/h. */
-extern "C" void w64_user32_screen(int* w, int* h);
-
 extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
     std::lock_guard<std::mutex> l(g_mu);
@@ -298,15 +294,11 @@ bool getDisplayName(HMONITOR h, WCHAR (&name)[32]) {
 }
 bool getDesktopCoordinates(HMONITOR h, RECT* r) {
     if (h != monitor() || !r) return false;
-    int cw = 0, ch = 0; w64_user32_screen(&cw, &ch);
-    std::lock_guard<std::mutex> l(g_mu);
-    *r = {0, 0, (LONG)(cw > 0 ? cw : (int)g_screen_w), (LONG)(ch > 0 ? ch : (int)g_screen_h)}; return true;
+    std::lock_guard<std::mutex> l(g_mu); *r = {0, 0, (LONG)g_screen_w, (LONG)g_screen_h}; return true;
 }
 bool getCurrentDisplayMode(HMONITOR h, WsiMode* m) {
     if (h != monitor() || !m) return false;
-    int cw = 0, ch = 0; w64_user32_screen(&cw, &ch);
-    std::lock_guard<std::mutex> l(g_mu);
-    *m = {cw > 0 ? uint32_t(cw) : g_screen_w, ch > 0 ? uint32_t(ch) : g_screen_h, {g_screen_hz, 1}, 32, false}; return true;
+    std::lock_guard<std::mutex> l(g_mu); *m = {g_screen_w, g_screen_h, {g_screen_hz, 1}, 32, false}; return true;
 }
 bool getDesktopDisplayMode(HMONITOR h, WsiMode* m) { return getCurrentDisplayMode(h, m); }
 extern "C" int w64_user32_mode(int i, int* w, int* h);   // runtime/src/user32.c: the same list as EnumDisplaySettings
