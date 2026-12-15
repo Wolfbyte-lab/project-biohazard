@@ -33,6 +33,9 @@
 #include "src/wsi/wsi_monitor.h"
 #include "src/dxvk/dxvk_platform_exts.h"
 
+/* the port's log sink (gfx/hp_d3d11.cpp), so clamp notices land in the runtime log */
+void w64_log(const char* fmt, ...);
+
 namespace {
 std::mutex g_mu;
 uint32_t g_screen_w = 1280, g_screen_h = 720, g_screen_hz = 60;
@@ -91,7 +94,7 @@ extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
     if (*w > g_screen_w || *h > g_screen_h) {
         uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
         uint32_t ch = *h > g_screen_h ? g_screen_h : *h;
-        std::fprintf(stderr, "[wsi] backbuffer %ux%u clamped to %ux%u (hp)\n", *w, *h, cw, ch);
+        w64_log("[wsi] backbuffer %ux%u clamped to %ux%u (hp)", *w, *h, cw, ch);
         *w = cw; *h = ch;
     }
 #else
