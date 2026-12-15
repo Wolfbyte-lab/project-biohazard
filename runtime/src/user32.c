@@ -209,13 +209,22 @@ static void MoveWindow_(CPU *c)
     RET(1);
 }
 static void put_rect(uint64_t r, int l, int t, int rr, int b) { int32_t v[4] = { l, t, rr, b }; memcpy((void *)(uintptr_t)r, v, 16); }
-static void GetClientRect_(CPU *c) { wnd_t *w = wnd(A(0)); if (!w) { screen_init(); put_rect(A(1), 0, 0, g_sw, g_sh); RET(1); } put_rect(A(1), 0, 0, w->w, w->h); RET(1); }
+/* hp: what the guest believes its window is, logged once per change */
+static void hp_log_rect(int slot, const char *what, int x, int y, int w, int h)
+{
+    static int lx[2] = { -1, -1 }, ly[2] = { -1, -1 }, lw[2] = { -1, -1 }, lh[2] = { -1, -1 };
+    if (x == lx[slot] && y == ly[slot] && w == lw[slot] && h == lh[slot]) return;
+    lx[slot] = x; ly[slot] = y; lw[slot] = w; lh[slot] = h;
+    w64_log("[user32] %s %dx%d at %d,%d", what, w, h, x, y);
+}
+static void GetClientRect_(CPU *c) { wnd_t *w = wnd(A(0)); if (!w) { screen_init(); put_rect(A(1), 0, 0, g_sw, g_sh); hp_log_rect(0, "client rect", 0, 0, g_sw, g_sh); RET(1); } put_rect(A(1), 0, 0, w->w, w->h); hp_log_rect(0, "client rect", 0, 0, w->w, w->h); RET(1); }
 static void GetWindowRect_(CPU *c)
 {
     screen_init();
     wnd_t *w = wnd(A(0));
     if (!w) { put_rect(A(1), 0, 0, g_sw, g_sh); RET(1); }
     put_rect(A(1), w->x, w->y, w->x + w->w, w->y + w->h);
+    hp_log_rect(1, "window rect", w->x, w->y, w->w, w->h);
     RET(1);
 }
 static void AdjustWindowRectEx_(CPU *c) { RET(1); }       /* no borders: client == window */
