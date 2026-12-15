@@ -550,6 +550,12 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
      * only enable Interlaced when explicitly requested or on low-RAM >= 900p. */
     int auto_il = (low_ram && sw >= 1600);
     int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (auto_il ? 1 : 0);
+    /* Fullscreen by default: the game's own fullscreen path lays the picture out on the panel,
+     * which borderless does not. The display mode list holds only the launcher resolution, so
+     * fullscreen cannot raise the render size. W64_WINDOW_MODE=windowed asks for borderless. */
+    const char *wm_env = getenv("W64_WINDOW_MODE");
+    int fs_on = !(wm_env && strcmp(wm_env, "windowed") == 0);
+    if (fs_on) setenv("W64_KEEP_WINDOWMODE", "1", 1);
     char want_sig[128], have_sig[128] = "";
     snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s\n",
              preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod,
@@ -562,12 +568,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     }
     if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
 
-    /* Fullscreen by default: the game's own fullscreen path lays the picture out on the panel,
-     * which borderless does not. The display mode list holds only the launcher resolution, so
-     * fullscreen cannot raise the render size. W64_WINDOW_MODE=windowed asks for borderless. */
-    const char *wm_env = getenv("W64_WINDOW_MODE");
-    int fs_on = !(wm_env && strcmp(wm_env, "windowed") == 0);
-    if (fs_on) setenv("W64_KEEP_WINDOWMODE", "1", 1);
     int res_idx = 0;
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
