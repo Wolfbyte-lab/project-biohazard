@@ -111,9 +111,23 @@ void hp_wsi_set_hz(uint32_t hz) {
  * presenter. */
 /* The size the guest is clamped to: the launcher's render resolution. DXVK asks for this when it
  * has to clamp a viewport but no render target is bound yet. */
+/* When the game keeps its own display resolution (no code of its own to write), nothing may be
+ * clamped or fitted: the guest lays its frame out for its own size, and shrinking its targets behind
+ * its back is what put the UI and the 3D on different canvases. */
+static int hp_no_target_clamp() {
+    static int v = -1;
+    if (v < 0) v = getenv("HP_NO_TARGET_CLAMP") != nullptr ? 1 : 0;
+    return v;
+}
+
 extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
     std::lock_guard<std::mutex> l(g_mu);
+    if (hp_no_target_clamp()) {
+        if (w) *w = g_surf_w ? g_surf_w : g_screen_w;
+        if (h) *h = g_surf_h ? g_surf_h : g_screen_h;
+        return;
+    }
     if (w) *w = g_screen_w;
     if (h) *h = g_screen_h;
 #else
@@ -130,6 +144,7 @@ extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
      * what the launcher said. The crop it was meant to fix is handled by the viewport clamp in
      * DXVK, which forces the guest's oversized viewport onto the smaller target. */
     std::lock_guard<std::mutex> l(g_mu);
+    if (hp_no_target_clamp()) return;
     if (!g_screen_fixed || !w || !h || !*w || !*h) return;
     if (*w > g_screen_w || *h > g_screen_h) {
         uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
