@@ -53,6 +53,7 @@ extern __thread uint8_t *w64_teb;
 CPU *w64_cpu(void);
 const char *w64_current_hostfn(void);
 int w64_user32_mode(int i, int *w, int *h);
+int w64_user32_mode_count(void);
 
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
@@ -539,7 +540,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     snprintf(dir, sizeof dir, "%s/game_overlay", userdir);
     mkdirs(dir);
     snprintf(p, sizeof p, "%s/re7_config.ini", dir);
-    snprintf(mp, sizeof mp, "%s/.cfg_re7_v2", userdir);
+    snprintf(mp, sizeof mp, "%s/.cfg_re7_v3", userdir);
     long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
     uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
     int low_ram = (ram <= (9ull << 30));
@@ -568,9 +569,10 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     }
     if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) return;
 
-    int res_idx = 0;
+    int res_idx = 0, dm_n = 0;
     for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
         if (mw == sw && mh == sh) res_idx = i;
+        dm_n = i + 1;
     }
 
     const char *tex = low_ram ? "STANDARD" : "HIGH";
@@ -633,12 +635,26 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "HDRMode=0\r\n",
         rmethod ? "Interlaced" : "Normal",
         res_idx, fs_on ? "true" : "false", fs_on ? "FullScreen" : "Borderless", aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
+    /* The mode table the game resolves FullScreenDisplayMode against. RE Engine stores the display
+     * mode as an index into this table and looks it up here, so a bare index with no table (what
+     * this file used to carry) left the game on its own 1920x1080 default however small the
+     * launcher resolution was. The table is the same list EnumDisplaySettings and DXGI enumerate,
+     * in the same order, so res_idx above is the index of the launcher resolution in it. */
+    fprintf(f, "[Render/Display]\r\nDisplayName=\\\\.\\DISPLAY1\r\nDisplayModeCount=%d\r\n", dm_n);
+    for (int k = 0; k < dm_n; k++) {
+        int mw = 0, mh = 0;
+        if (!w64_user32_mode(k, &mw, &mh)) break;
+        fprintf(f, "DisplayMode%d_Width=%d\r\nDisplayMode%d_Height=%d\r\n"
+                   "DisplayMode%d_RefreshRateNumerator=60000\r\nDisplayMode%d_RefreshRateDenominator=1000\r\n",
+                k, mw, k, mh, k, k);
+    }
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 %s %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
+    w64_log("[android] wrote re7_config.ini (DX11 %s %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d, display mode %d of %d)",
             fs_on ? "FullScreen" : "Borderless",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram);
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram,
+            res_idx, dm_n);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
