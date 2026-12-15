@@ -2103,6 +2103,45 @@ replace("src/vulkan/vulkan_presenter.cpp",
 
 # hp_wsi_target_size lives in gfx/dxvk/hp_wsi.cpp; declare it at file scope (a linkage
 # specification is not allowed inside a function body).
+# ---- the guest's own render targets are the launcher's size too ----
+# The display mode the guest resolves is its own (1920x1080 here), so it creates its scene, UI and
+# post targets at that size and pays for every one of those pixels, and then the present blit throws
+# them away by scaling down to the launcher's back buffer. Creating those targets at the launcher
+# size puts the whole pipeline at the size the screen actually shows. Only targets that are at least
+# the render size and share its aspect are touched, so square shadow maps and half-res post targets
+# keep their own geometry; the draw-time fit scales the guest's viewports onto whatever it binds.
+replace("src/d3d11/d3d11_device.cpp",
+        "#include <algorithm>\n",
+        "#include <algorithm>\n"
+        "extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);   /* hp: gfx/dxvk/hp_wsi.cpp */\n", 1)
+replace("src/d3d11/d3d11_device.cpp",
+        "    D3D11_COMMON_TEXTURE_DESC desc;\n"
+        "    desc.Width          = pDesc->Width;\n"
+        "    desc.Height         = pDesc->Height;\n"
+        "    desc.Depth          = 1;\n",
+        "    D3D11_COMMON_TEXTURE_DESC desc;\n"
+        "    desc.Width          = pDesc->Width;\n"
+        "    desc.Height         = pDesc->Height;\n"
+        "\n"
+        "    if ((pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))\n"
+        "     && desc.Width && desc.Height) {\n"
+        "      uint32_t rw = 0, rh = 0;\n"
+        "      hp_wsi_target_size(&rw, &rh);\n"
+        "      if (rw && rh && desc.Width >= rw && desc.Height >= rh\n"
+        "       && (desc.Width != rw || desc.Height != rh)) {\n"
+        "        float a = float(desc.Width) / float(desc.Height);\n"
+        "        float b = float(rw) / float(rh);\n"
+        "        if (a > b * 0.98f && a < b * 1.02f) {\n"
+        "          static int hp_rt_n = 0;\n"
+        "          if (hp_rt_n < 8) { hp_rt_n++; Logger::warn(str::format(\"D3D11: target \", desc.Width,\n"
+        "            \"x\", desc.Height, \" created as \", rw, \"x\", rh, \" (hp)\")); }\n"
+        "          desc.Width = rw; desc.Height = rh;\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    desc.Depth          = 1;\n")
+
 replace("src/dxvk/dxvk_context.cpp",
         "namespace dxvk {\n",
         "extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);\n\nnamespace dxvk {\n", 1)
