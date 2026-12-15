@@ -136,6 +136,19 @@ extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
 #endif
 }
 
+/* The launcher's render size, whatever HP_NO_TARGET_CLAMP says: the swap chain is rewritten to
+ * this before it is created, so it is the size the guest is told to draw into. */
+extern "C" void hp_wsi_render_size(uint32_t* w, uint32_t* h) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> l(g_mu);
+    if (w) *w = g_screen_w;
+    if (h) *h = g_screen_h;
+#else
+    if (w) *w = 0;
+    if (h) *h = 0;
+#endif
+}
+
 extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
     /* The clamp is the launcher resolution, full stop. An earlier experiment skipped it in
