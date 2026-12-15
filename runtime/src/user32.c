@@ -634,7 +634,10 @@ static void EnumDisplayMonitors_(CPU *c)
  * on Android). A single 16:10 mode made House Party's own resolution list come out empty, and the
  * game then asked for 1x1. Shared with DXGI (gfx/dxvk/hp_wsi.cpp, w64_user32_mode). */
 static const uint16_t g_modes[][2] = {
-    { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
+    /* phone-sized steps first: the launcher resolution is the CEILING, and these are what the
+     * game's own Screen Resolution selector can drop to underneath it (540, 480, 360). */
+    { 640, 360 }, { 800, 600 }, { 854, 480 }, { 960, 540 }, { 1024, 576 }, { 1024, 768 },
+    { 1280, 720 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
     { 1600, 1000 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 },
 };
 int w64_user32_mode(int i, int *w, int *h)
