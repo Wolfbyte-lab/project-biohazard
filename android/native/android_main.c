@@ -556,6 +556,38 @@ static char *cfg_slurp(const char *path, long *out_len)
     return b;
 }
 
+/* Remove every FullScreenDisplayMode line from the file in place. Returns how many were removed,
+ * -1 when the file cannot be read. Everything else - our preset, and any table the game added - is
+ * kept: rewriting our template would throw the game's own table away with it. */
+static int strip_mode_key(const char *path)
+{
+    long len = 0;
+    char *buf = cfg_slurp(path, &len);
+    if (!buf) return -1;
+    char *out = (char *)malloc((size_t)len + 1);
+    if (!out) { free(buf); return -1; }
+    size_t o = 0;
+    int removed = 0;
+    const char *l = buf;
+    while (*l) {
+        const char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) + 1 : strlen(l);
+        if (!(n >= 22 && !strncmp(l, "FullScreenDisplayMode=", 22))) {
+            memcpy(out + o, l, n);
+            o += n;
+        } else {
+            removed++;
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    out[o] = 0;
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(out, 1, o, f); fclose(f); }
+    free(out); free(buf);
+    return removed;
+}
+
 static int cfg_int_before(const char *line, const char *at)
 {
     const char *q = at;
@@ -724,6 +756,17 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     } else {
         dm_line[0] = 0;
         setenv("HP_NO_TARGET_CLAMP", "1", 1);
+        if (access(p, F_OK) == 0) {
+            /* The file still holds the value we wrote last time, and the game reads it as one of
+             * its codes. With no code of our own to write, take the key out instead of leaving a
+             * number behind that means a mode we never intended - keeping the preset and any table
+             * the game added. This is the whole point of the fallback, so it cannot go through the
+             * "kept as written" path. */
+            int n = strip_mode_key(p);
+            w64_log("[android] re7_config.ini: no code to write, removed %d FullScreenDisplayMode line(s), clamp off", n);
+            return;
+        }
+        w64_log("[android] re7_config.ini absent: writing it with no display-mode key, clamp off");
     }
     char want_sig[160], have_sig[160] = "";
     snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s:c%d\n",
