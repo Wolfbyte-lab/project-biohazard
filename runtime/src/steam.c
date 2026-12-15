@@ -3,6 +3,7 @@
  */
 #include "w64.h"
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -36,6 +37,97 @@ static void steam_save_path(const char *rel, char *out, size_t cap)
     }
     clean[j] = 0;
     snprintf(out, cap, "%s/%s", dir, clean[0] ? clean : "unnamed");
+}
+
+
+/* Atomic save write (0.4.9): the old sync FileWrite truncated the only
+ * copy in place with no fsync, so a crash/kill mid-write of data000.bin
+ * destroyed the save ("back to the beginning"). Write tmp + fsync, keep
+ * a single .bak of the previous save, then rename(tmp, sp) over the top
+ * (atomic, sp is never absent), fsync the directory. A mutex + per-thread
+ * tmp name stop sync/async writes of the same file trampling each other. */
+static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int steam_save_is_sidecar(const char *name)
+{
+    size_t n = strlen(name);
+    return (n > 4 && !strcmp(name + n - 4, ".tmp"))
+        || (n > 4 && !strcmp(name + n - 4, ".bak"));
+}
+
+static void steam_fsync_dir_of(const char *path)
+{
+    char dir[1200];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
+    int fd = open(dir, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+}
+
+/* Refresh .bak from the current sp without ever destroying the old .bak
+ * first: build the new backup under a .tmp name (hardlink when the FS
+ * allows it, plain copy otherwise — FUSE/sdcardfs returns EPERM for
+ * link()), fsync, then rename over .bak. Any failure leaves the previous
+ * .bak untouched. Caller holds g_save_mu. */
+static void steam_save_backup(const char *sp, const char *bak)
+{
+    if (access(sp, F_OK) != 0) return; /* first save: nothing to back up */
+    char baktmp[1400];
+    snprintf(baktmp, sizeof baktmp, "%s.%ld.tmp", bak, (long)pthread_self());
+    unlink(baktmp);
+    if (link(sp, baktmp) == 0) {
+        if (rename(baktmp, bak) == 0) steam_fsync_dir_of(bak);
+        else unlink(baktmp);
+        return;
+    }
+    FILE *in = fopen(sp, "rb");
+    FILE *out = in ? fopen(baktmp, "wb") : NULL;
+    int ok = 0;
+    if (in && out) {
+        char chunk[65536];
+        size_t n;
+        ok = 1;
+        while ((n = fread(chunk, 1, sizeof chunk, in)) > 0) {
+            if (fwrite(chunk, 1, n, out) != n) { ok = 0; break; }
+        }
+        if (ferror(in)) ok = 0;
+        if (ok && (fflush(out) != 0 || fsync(fileno(out)) != 0)) ok = 0;
+    }
+    if (out) fclose(out);
+    if (in) fclose(in);
+    if (ok && rename(baktmp, bak) == 0) steam_fsync_dir_of(bak);
+    else unlink(baktmp); /* old .bak stays as the fallback */
+}
+
+static int steam_save_write_atomic(const char *sp, const void *buf, size_t sz)
+{
+    char tmp[1400], bak[1400];
+    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", sp, (long)pthread_self());
+    snprintf(bak, sizeof bak, "%s.bak", sp);
+    pthread_mutex_lock(&g_save_mu);
+    int ok = 0;
+    FILE *fp = fopen(tmp, "wb");
+    if (fp) {
+        size_t wn = sz > 0 ? fwrite(buf, 1, sz, fp) : 0;
+        if (wn == sz && fflush(fp) == 0 && fsync(fileno(fp)) == 0) ok = 1;
+        fclose(fp);
+    }
+    if (ok) {
+        /* Backup previous save without ever removing sp or the old .bak
+         * before the new backup is guaranteed (see steam_save_backup). */
+        steam_save_backup(sp, bak);
+        if (rename(tmp, sp) == 0) {
+            steam_fsync_dir_of(sp);
+        } else {
+            ok = 0;
+            unlink(tmp);
+        }
+    } else {
+        unlink(tmp);
+    }
+    pthread_mutex_unlock(&g_save_mu);
+    return ok;
 }
 
 const char *w64_current_hostfn(void);
@@ -281,12 +373,9 @@ static void method(CPU *c)
             int32_t sz = AI(3);
             if (fn && buf && sz >= 0) {
                 steam_save_path(fn, sp, sizeof sp);
-                FILE *fp = fopen(sp, "wb");
-                if (fp) {
-                    if (sz > 0) fwrite(buf, 1, (size_t)sz, fp);
-                    fclose(fp);
+                if (steam_save_write_atomic(sp, buf, (size_t)sz)) {
                     r = 1;
-                    w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok", fn, sz);
+                    w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok (atomic)", fn, sz);
                 }
             }
         } else if (k == 1) { /* FileRead(pchFile, pvData, cubDataToRead) */
@@ -309,15 +398,7 @@ static void method(CPU *c)
             int32_t er = 2; /* k_EResultFail */
             if (fn && (buf || sz == 0)) {
                 steam_save_path(fn, sp, sizeof sp);
-                char tmp[1300];
-                snprintf(tmp, sizeof tmp, "%s.tmp", sp);
-                FILE *fp = fopen(tmp, "wb");
-                if (fp) {
-                    size_t wn = sz > 0 ? fwrite(buf, 1, sz, fp) : 0;
-                    fclose(fp);
-                    if (wn == sz && rename(tmp, sp) == 0) er = 1; /* k_EResultOK */
-                    else unlink(tmp);
-                }
+                if (steam_save_write_atomic(sp, buf, sz)) er = 1; /* k_EResultOK */
             }
             r = apicall_add(1, er, 0, sz, NULL);
             w64_log("[steam] RemoteStorage FileWriteAsync(%s, %u B) -> call=%llu res=%d",
@@ -391,7 +472,7 @@ static void method(CPU *c)
             int cnt = 0;
             if (dp) {
                 struct dirent *de;
-                while ((de = readdir(dp)) != NULL) if (de->d_name[0] != '.') cnt++;
+                while ((de = readdir(dp)) != NULL) if (de->d_name[0] != '.' && !steam_save_is_sidecar(de->d_name)) cnt++;
                 closedir(dp);
             }
             r = (uint64_t)cnt;
@@ -404,9 +485,15 @@ static void method(CPU *c)
             if (dp) {
                 struct dirent *de;
                 while ((de = readdir(dp)) != NULL) {
-                    if (de->d_name[0] == '.') continue;
+                    if (de->d_name[0] == '.' || steam_save_is_sidecar(de->d_name)) continue;
                     if (idx++ == want) {
-                        snprintf(s_fname, sizeof s_fname, "%s", de->d_name);
+                        /* Return the name the game itself uses: the flat
+                         * on-disk name win64_save_data000.bin maps back to
+                         * ./win64_save/data000.bin (first '_' = '/'). */
+                        const char *us = strchr(de->d_name, '_');
+                        if (us) snprintf(s_fname, sizeof s_fname, "./%.*s/%s",
+                                         (int)(us - de->d_name), de->d_name, us + 1);
+                        else snprintf(s_fname, sizeof s_fname, "%s", de->d_name);
                         char fp2[1400]; struct stat st;
                         snprintf(fp2, sizeof fp2, "%s/%s", dirp, de->d_name);
                         if (A(2)) wr32(A(2), (stat(fp2, &st) == 0) ? (uint32_t)st.st_size : 0);

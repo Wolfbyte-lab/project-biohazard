@@ -1457,87 +1457,147 @@ static void mf_CreateSourceReader_(CPU *c)
             is_istream = 0;
         }
         if (guest_obj) {
+            /* Sniff-first (item5): ASF/WMV has no Android extractor/decoder in
+             * this path, so detect it from the 16-byte GUID alone and answer
+             * with the shim immediately -- no mkstemp, no 256 KiB guest read,
+             * no buffer churn. Non-ASF streams keep the exact old buffering
+             * path (sniffed bytes are written first, stream is not re-seeked).
+             * Kill-switch: HP_MF_SNIFF_FAST=0 restores read-then-detect. */
+            static const uint8_t asf_guid[16] = {
+                0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+                0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
+            };
+            static int sniff_fast = -1;
+            int sf = __atomic_load_n(&sniff_fast, __ATOMIC_RELAXED);
+            if (sf < 0) {
+                const char *e = getenv("HP_MF_SNIFF_FAST");
+                sf = !(e && e[0] == '0' && e[1] == '\0');
+                __atomic_store_n(&sniff_fast, sf, __ATOMIC_RELAXED);
+            }
             uint64_t gvt = rd64(guest_obj);
-            char tmpp[1400];
-            snprintf(tmpp, sizeof tmpp, "%s/.mf_vid_XXXXXX", w64_userdir[0] ? w64_userdir : "/data/local/tmp");
-            int fd = mkstemp(tmpp);
-            if (fd >= 0) {
-                unlink(tmpp); /* auto-freed when fd closes */
-                uint8_t *chunk = (uint8_t *)malloc(262144);
-                uint64_t *pos_out = (uint64_t *)calloc(2, sizeof(uint64_t));
-                uint32_t *got_out = (uint32_t *)calloc(2, sizeof(uint32_t));
-                uint64_t total = 0;
-                uint8_t hdr[16] = { 0 };
-                uint32_t hdr_filled = 0;
-                int skipped_asf = 0;
-                static const uint8_t asf_guid[16] = {
-                    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
-                    0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
-                };
-                if (chunk && pos_out && got_out && gvt) {
-                    if (is_istream) {
-                        /* IStream::Seek(this, 0, STREAM_SEEK_SET=0, &pos) -> slot 5 */
-                        uint64_t seek_fn = rd64(gvt + 5 * 8);
-                        if (seek_fn) w64_call(c, seek_fn, 4, guest_obj, 0ull, 0ull, (uint64_t)(uintptr_t)pos_out);
-                    } else {
-                        /* IMFByteStream::SetCurrentPosition(this, 0) -> slot 10 */
-                        uint64_t seek_fn = rd64(gvt + 10 * 8);
-                        if (seek_fn) w64_call(c, seek_fn, 2, guest_obj, 0ull);
-                    }
-                    uint64_t read_fn = rd64(gvt + (is_istream ? 3 * 8 : 5 * 8));
-                    while (read_fn && total < (512ull << 20)) {
-                        *got_out = 0;
-                        int32_t hr = (int32_t)w64_call(c, read_fn, 4, guest_obj,
-                                                       (uint64_t)(uintptr_t)chunk, 262144ull,
-                                                       (uint64_t)(uintptr_t)got_out);
-                        uint32_t got = *got_out;
-                        if (got == 0 || hr < 0) break;
-                        if (hdr_filled < 16) {
-                            uint32_t take = got < (16 - hdr_filled) ? got : (16 - hdr_filled);
-                            memcpy(hdr + hdr_filled, chunk, take);
-                            hdr_filled += take;
-                            if (hdr_filled == 16 && memcmp(hdr, asf_guid, 16) == 0) {
-                                /* ASF/WMV: Android has no ASF extractor or VC-1/WMA decoder
-                                 * in this path (decoded=0 in every attempt). Skip straight
-                                 * to the shim placeholder instead of buffering the whole
-                                 * 61-119 MiB video first. */
-                                skipped_asf = 1;
-                                total = 0;
-                                break;
-                            }
-                        }
-                        uint32_t off = 0;
-                        while (off < got) {
-                            ssize_t wr = write(fd, chunk + off, got - off);
-                            if (wr <= 0) { total = 0; break; }
-                            off += (uint32_t)wr;
-                        }
-                        if (off < got) break;
-                        total += got;
-                        if (hr == 1 /* S_FALSE */) break;
-                    }
+            uint64_t pos_out[2] = { 0, 0 };
+            uint32_t got_out[2] = { 0, 0 };
+            uint8_t hdr[16] = { 0 };
+            uint32_t sniffed = 0;
+            int sniff_eof = 0;
+            uint64_t seek_fn = gvt ? rd64(gvt + (is_istream ? 5 * 8 : 10 * 8)) : 0;
+            uint64_t read_fn = gvt ? rd64(gvt + (is_istream ? 3 * 8 : 5 * 8)) : 0;
+            if (seek_fn) {
+                if (is_istream)
+                    w64_call(c, seek_fn, 4, guest_obj, 0ull, 0ull, (uint64_t)(uintptr_t)pos_out);
+                else
+                    w64_call(c, seek_fn, 2, guest_obj, 0ull);
+            }
+            if (sf && read_fn) {
+                int32_t hr = (int32_t)w64_call(c, read_fn, 4, guest_obj,
+                                               (uint64_t)(uintptr_t)hdr, 16ull,
+                                               (uint64_t)(uintptr_t)got_out);
+                if (hr < 0) {
+                    /* Same outcome as the old read-then-detect path (first
+                     * read fails -> total 0 -> shim), without mkstemp/chunk. */
+                    w64_log("[mf-codec] reader %p: sniff read failed hr=0x%08x, using shim fallback",
+                            (void *)sr, (uint32_t)hr);
+                    goto mf_reader_done;
                 }
-                free(chunk); free(pos_out); free(got_out);
-                if (total > 64) {
-                    lseek(fd, 0, SEEK_SET);
-                    w64_log("[mf-codec] reader %p: buffered %.2f MiB from %s (hdr=%02x%02x%02x%02x '%c%c%c%c')",
-                            (void *)sr, (double)total / (1024.0 * 1024.0),
-                            is_istream ? "IStream" : "IMFByteStream",
-                            hdr[0], hdr[1], hdr[2], hdr[3],
-                            isprint(hdr[4]) ? hdr[4] : '.', isprint(hdr[5]) ? hdr[5] : '.',
-                            isprint(hdr[6]) ? hdr[6] : '.', isprint(hdr[7]) ? hdr[7] : '.');
-                    sr->vid = mf_vid_open_fd(fd, total, sr);
-                    if (!sr->vid) close(fd);
-                } else if (skipped_asf) {
-                    w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
-                            (void *)sr);
-                    close(fd);
-                } else {
-                    w64_log("[mf-codec] reader %p: stream empty/short (%llu bytes), using shim fallback",
-                            (void *)sr, (unsigned long long)total);
-                    close(fd);
+                sniffed = got_out[0] <= 16 ? got_out[0] : 16;
+                if (hr == 1 /* S_FALSE */ || sniffed == 0) sniff_eof = 1; /* short read != EOF: loop continues */
+                if (sniffed == 16 && memcmp(hdr, asf_guid, 16) == 0) {
+                    static unsigned sniff_hits;
+                    unsigned hits = __atomic_add_fetch(&sniff_hits, 1, __ATOMIC_RELAXED);
+                    w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback, sniff #%u)",
+                            (void *)sr, hits);
+                    goto mf_reader_done;
                 }
             }
+            {
+                char tmpp[1400];
+                snprintf(tmpp, sizeof tmpp, "%s/.mf_vid_XXXXXX", w64_userdir[0] ? w64_userdir : "/data/local/tmp");
+                int fd = mkstemp(tmpp);
+                if (fd >= 0) {
+                    unlink(tmpp); /* auto-freed when fd closes */
+                    /* Reused per-thread chunk: no realloc per reader. Bounded
+                     * 256 KiB per thread that ever opens a real FMV. Depth
+                     * guard: a guest read_fn that re-enters this function on
+                     * the same thread must not clobber the outer chunk, so
+                     * nested calls fall back to a heap chunk freed on exit. */
+                    static __thread uint8_t *chunk;
+                    static __thread int chunk_depth;
+                    uint8_t *chunk_heap = NULL;
+                    uint8_t *chunk_buf;
+                    if (chunk_depth == 0) {
+                        if (!chunk) chunk = (uint8_t *)malloc(262144);
+                        chunk_buf = chunk;
+                    } else {
+                        chunk_heap = (uint8_t *)malloc(262144);
+                        chunk_buf = chunk_heap;
+                    }
+                    chunk_depth++;
+                    uint64_t total = 0;
+                    uint32_t hdr_filled = sniffed;
+                    int skipped_asf = 0;
+                    if (chunk_buf && read_fn) {
+                        if (sniffed) {
+                            uint32_t off = 0;
+                            while (off < sniffed) {
+                                ssize_t wr = write(fd, hdr + off, sniffed - off);
+                                if (wr <= 0) break;
+                                off += (uint32_t)wr;
+                            }
+                            total = off;
+                            if (off < sniffed) { total = 0; sniff_eof = 1; }
+                        }
+                        while (!sniff_eof && total < (512ull << 20)) {
+                            got_out[0] = 0;
+                            int32_t hr = (int32_t)w64_call(c, read_fn, 4, guest_obj,
+                                                           (uint64_t)(uintptr_t)chunk_buf, 262144ull,
+                                                           (uint64_t)(uintptr_t)got_out);
+                            uint32_t got = got_out[0];
+                            if (got == 0 || hr < 0) break;
+                            if (hdr_filled < 16) { /* completes a short sniff too */
+                                uint32_t take = got < (16 - hdr_filled) ? got : (16 - hdr_filled);
+                                memcpy(hdr + hdr_filled, chunk_buf, take);
+                                hdr_filled += take;
+                                if (hdr_filled == 16 && memcmp(hdr, asf_guid, 16) == 0) {
+                                    skipped_asf = 1;
+                                    total = 0;
+                                    break;
+                                }
+                            }
+                            uint32_t off = 0;
+                            while (off < got) {
+                                ssize_t wr = write(fd, chunk_buf + off, got - off);
+                                if (wr <= 0) { total = 0; break; }
+                                off += (uint32_t)wr;
+                            }
+                            if (off < got) break;
+                            total += got;
+                            if (hr == 1 /* S_FALSE */) break;
+                        }
+                    }
+                    if (total > 64) {
+                        lseek(fd, 0, SEEK_SET);
+                        w64_log("[mf-codec] reader %p: buffered %.2f MiB from %s (hdr=%02x%02x%02x%02x '%c%c%c%c')",
+                                (void *)sr, (double)total / (1024.0 * 1024.0),
+                                is_istream ? "IStream" : "IMFByteStream",
+                                hdr[0], hdr[1], hdr[2], hdr[3],
+                                isprint(hdr[4]) ? hdr[4] : '.', isprint(hdr[5]) ? hdr[5] : '.',
+                                isprint(hdr[6]) ? hdr[6] : '.', isprint(hdr[7]) ? hdr[7] : '.');
+                        sr->vid = mf_vid_open_fd(fd, total, sr);
+                        if (!sr->vid) close(fd);
+                    } else if (skipped_asf) {
+                        w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
+                                (void *)sr);
+                        close(fd);
+                    } else {
+                        w64_log("[mf-codec] reader %p: stream empty/short (%llu bytes), using shim fallback",
+                                (void *)sr, (unsigned long long)total);
+                        close(fd);
+                    }
+                    chunk_depth--;
+                    free(chunk_heap);
+                }
+            }
+        mf_reader_done:;
         }
     }
 #endif

@@ -31,6 +31,25 @@ const STAGING_MAX_SPEC_INSNS: usize = 8192;
 const STAGING_MAX_SPEC_ONE_INSNS: usize = 1024;
 const STAGING_SPEC_BUDGET_MS: u128 = 3;
 
+/// Speculative staging time budget per demand miss, from
+/// `W64_JIT_STAGING_SPEC_MS` (read once): default 3 ms; android_main sets
+/// 1 ms on Mali so the compile_lock hold (which a render/DXGI thread can
+/// wait on) stays short in open areas. Clamped to [0, 10]; 0 compiles only
+/// the demanded function.
+fn staging_spec_budget_ms() -> u128 {
+    static BUDGET: OnceLock<u128> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("W64_JIT_STAGING_SPEC_MS").unwrap_or_default();
+        let budget = raw
+            .trim()
+            .parse::<u128>()
+            .map(|v| v.min(10))
+            .unwrap_or(STAGING_SPEC_BUDGET_MS);
+        eprintln!("[jit] staging speculative budget_ms={budget} (W64_JIT_STAGING_SPEC_MS={raw:?})");
+        budget
+    })
+}
+
 /// Staging target in bytes, from `W64_JIT_STAGING` (read once, logged once):
 /// unset/`1` = one host page (16 KiB on the target device, so a full batch
 /// packs into a single page instead of one page per function), `0` = off
@@ -269,7 +288,7 @@ impl JitEngine {
             if batch.len() >= STAGING_MAX_FUNCS
                 || batch_bytes >= target_bytes
                 || scanned >= STAGING_MAX_SCAN
-                || spec_start.elapsed().as_millis() >= STAGING_SPEC_BUDGET_MS
+                || spec_start.elapsed().as_millis() >= staging_spec_budget_ms()
             {
                 break;
             }

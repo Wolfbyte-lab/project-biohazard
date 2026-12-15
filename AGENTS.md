@@ -27,12 +27,20 @@ Target device: Redmi Note 14, Helio G99, **Mali-G57 MC2**, Android 16, ABI `arm6
 These rules are fixed for every AI/agent working on this fork; do not relitigate them per task.
 
 - **GPU driver**: the working custom driver is **PanVK faux123 universal** (Mesa, ICD-only).
+  Since 0.4.9 it is also **bundled** (v2.0.0, MIT; `tools/fetch_deps.sh` downloads the
+  pinned release and verifies the library sha256, `tools/build_android_so.sh` copies
+  `libvulkan_panfrost.so` into jniLibs like Turnip): Auto mode on Mali uses an imported
+  driver first, else the bundled one, else System. The owner's phone-proven rc17 import
+  therefore still wins until he removes it; bundled v2.0.0 is unproven on his phone.
   FristOneRR builds do **not** work on this phone. Vulkan wrappers (FristOneRR wrapper,
   wrapper-leegao) are abandoned and proven not to load/work in this APK — never reintroduce them,
   not even behind a toggle.
-- **DXVK**: **2.6.9 is the play backend** on Mali. 2.4.1 is proven bad on this phone (recreates the
-  surface ~2x/frame, backgrounding crash). 1.10.3-async gave no FPS gain. The launcher default
-  (1.9.2) does not change without the owner's explicit say-so.
+- **DXVK**: owner decision 2026-12-15 — **1.10.3-async is the Mali focus** (most stable on Mali,
+  the Winlator-proven line, only backend with a real chance on stock Mali/System); keep porting
+  proven 2.6.9 settings to it where the keys exist there. 2.6.9-gplall remains available and
+  measured faster with PanVK on this phone; do not remove it. 2.4.1 is proven bad (recreates the
+  surface ~2x/frame, backgrounding crash). The launcher default (1.9.2) does not change without
+  the owner's explicit say-so.
 - **Never patch `re7.exe`** (or any game binary): no proven FPS gain, can break the JIT.
   Never commit game files (see clean-room boundary above).
 - **TSO** (x86 total-store-order emulation changes) stays **out** without explicit owner approval,

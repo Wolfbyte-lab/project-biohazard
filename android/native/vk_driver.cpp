@@ -2,7 +2,9 @@
 // Supports:
 //   - RE2_VK_DRIVER=auto   : Auto-select bundled Mesa Turnip ONLY on Adreno 6xx; System Vulkan on
 //                            Adreno 7xx/8xx; on Mali/Immortalis/Xclipse (ARM vendor 0x13B5) auto-pick
-//                            an installed custom driver (PanVK preferred) when one exists, else System.
+//                            an installed custom driver (PanVK preferred) when one exists, else the
+//                            bundled PanVK faux123 (libvulkan_panfrost.so, MIT) when packaged,
+//                            else System. Imported drivers always win over the bundled one.
 //   - RE2_VK_DRIVER=turnip : Force bundled Mesa Turnip (libvulkan_turnip.so).
 //   - RE2_VK_DRIVER=system : Force stock System Vulkan driver.
 //   - RE2_VK_DRIVERS_DIR   : Directory with installed custom drivers (filesDir/drivers); used by
@@ -450,6 +452,19 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 maliAutoPick = true;
                 __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
                     "Mali auto-pick: custom driver '%s' (%s)", fName.c_str(), fLib.c_str());
+            } else if (access((hooks + "libvulkan_panfrost.so").c_str(), R_OK) == 0) {
+                /* Bundled PanVK faux123 (Mesa, MIT; fetched pinned+sha256-verified
+                 * by tools/fetch_deps.sh, copied into jniLibs like Turnip). Only
+                 * a fallback: an imported driver above always wins, and explicit
+                 * system/turnip modes never reach here. Load failure falls back
+                 * to System via the isCustom path below. */
+                drvDir = hooks;
+                drvLib = "libvulkan_panfrost.so";
+                customName = "PanVK faux123 v2.0.0 (bundled)";
+                isCustom = true;
+                maliAutoPick = true;
+                __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                    "Mali auto-pick: bundled PanVK faux123 (no imported driver)");
             }
         }
         if (!isCustom) {

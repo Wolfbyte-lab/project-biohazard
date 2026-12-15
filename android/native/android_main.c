@@ -127,7 +127,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
     pos = crash_puts(buf, pos, "\n");
     crash_write(buf, pos);
     if (g_crash_fd >= 0) fsync(g_crash_fd);
-    signal(sig, SIG_DFL);
+    { struct sigaction dfl; memset(&dfl, 0, sizeof dfl);
+      dfl.sa_handler = SIG_DFL; sigemptyset(&dfl.sa_mask);
+      sigaction(sig, &dfl, NULL); } /* sigaction, not signal(): async-signal-safe */
     sigset_t set; sigemptyset(&set); sigaddset(&set, sig);
     sigprocmask(SIG_UNBLOCK, &set, NULL);
     raise(sig);
@@ -634,14 +636,21 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
      * Normal, and the High preset keeps its full effect set. Interlaced
      * forces FXAA+TAA below (checkerboard needs TAA to reconstruct). */
     int mali_defaults = (low_ram && !is_high);
-    int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (mali_defaults ? 1 : 0);
-    const char *iqr = mali_defaults ? "0.7" : "1";
+    /* Light profile (Eai 2026-12-15): preset low OR Mali/low-RAM gets the
+     * explicit light directives below. Explicit launcher Interlaced choice
+     * still wins (HP_RE2_INTERLACED); High preset is untouched. */
+    int light_defaults = (is_low || mali_defaults);
+    int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (light_defaults ? 1 : 0);
+    const char *iqr = light_defaults ? "0.7" : "1";
     char want_sig[128], have_sig[128] = "";
-    /* :mali1 suffix forces a one-time reseed on existing installs so the new
-     * defaults actually land; after that the signature matches and the
-     * config is preserved (never rewritten per boot). */
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:mali1\n",
-             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod);
+    /* :light1 suffix forces a one-time reseed on existing installs so the new
+     * light defaults actually land; after that the signature matches and the
+     * config is preserved (never rewritten per boot). Non-light installs
+     * (High/balanced on non-low-RAM) keep the previous :mali1 suffix so this
+     * change does not force a reseed that would wipe their config. */
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s\n",
+             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod,
+             light_defaults ? "light1" : "mali1");
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
@@ -736,11 +745,18 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         tex = low_ram ? "STANDARD" : "HIGH"; samp = "Anisotropic16"; mesh = "HIGH"; aa = "FXAA+TAA";
         shd = "HIGH"; ao = "HBAO+"; ssr = "ON"; ssss = "ON"; bloom = "true"; flare = "true"; dof = "true";
     }
-    if (mali_defaults) {
-        /* Heavy fragment-shader effects off on Mali/low-RAM (verified seed keys).
-         * No verified INI key for Volumetric Lighting exists in this seed, so
-         * EffectVolume is left as-is rather than inventing a key. */
-        ao = "NONE"; ssss = "OFF"; bloom = "false"; flare = "false";
+    const char *shd_cache = "true";
+    if (light_defaults) {
+        /* Explicit light directives, verified seed keys only:
+         * ShadowQuality=LOW, ShadowCacheEnable=false, AOSetting=NONE,
+         * SSRSetting=OFF, SSSSSetting=OFF, BloomEnable=false,
+         * LensFlareEnable=false (RenderingMethod/ImageQualityRate above).
+         * NOT written, no verified key/value in this seed:
+         * VolumetricLighting (EffectVolume left as-is) and
+         * AntiAliasing=Off (seed values are FXAA/TAA/FXAA+TAA, and
+         * Interlaced needs TAA to reconstruct). */
+        shd = "LOW"; shd_cache = "false";
+        ao = "NONE"; ssr = "OFF"; ssss = "OFF"; bloom = "false"; flare = "false";
     }
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
@@ -765,7 +781,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "DepthOfFiledEnable=%s\r\n"
         "ShadowQuality=%s\r\n"
         "DynamicShadowEnable=false\r\n"
-        "ShadowCacheEnable=true\r\n"
+        "ShadowCacheEnable=%s\r\n"
         "TransparentBufferQuality=NONE\r\n"
         "MeshQuality=%s\r\n"
         "TextureQuality=%s\r\n"
@@ -783,12 +799,12 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "[Display]\r\n"
         "HDRMode=0\r\n",
         rmethod ? "Interlaced" : "Normal", iqr,
-        res_idx, aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
+        res_idx, aa, dof, shd, shd_cache, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, mali_defaults, tex, low_ram, res_idx, n_modes);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, mali_defaults=%d, light=%d, shadow=%s, shadow_cache=%s, ssr=%s, aa=%s, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, mali_defaults, light_defaults, shd, shd_cache, ssr, aa, tex, low_ram, res_idx, n_modes);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
@@ -965,7 +981,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int system_mali = getenv("RE2_VK_SYSTEM") && atoi(getenv("RE2_VK_SYSTEM")) != 0
         && vendor_env && strtol(vendor_env, NULL, 0) == 0x13B5;
     if (system_mali) {
-        setenv("W64_VRAM_MB", "2048", 1);
+        /* Manual launcher VRAM choice wins; only auto gets the 2048 cap. */
+        const char *vram_env = getenv("W64_VRAM_MB");
+        if (!vram_env || !*vram_env) setenv("W64_VRAM_MB", "2048", 1);
         char mp[1200], cp[1200];
         snprintf(mp, sizeof mp, "%s/.system_boot_incomplete", w64_userdir);
         if (access(mp, F_OK) == 0) {
@@ -981,7 +999,40 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 tbdr_safe ? "on" : "off");
     }
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
-    int compiler_threads = system_mali ? 2 : ((sh_env && *sh_env) ? atoi(sh_env) : 2); /* Mali default: 2 compiler threads leave big cores to the game/JIT; launcher choice still wins */
+    /* Mali detection for the 1.10.3 profile: vendor env is only set by the
+     * System preflight, so on PanVK fall back to the detected GPU name. */
+    const char *gpu_name = re2GetDetectedGpu();
+    int is_mali = system_mali
+        || (vendor_env && strtol(vendor_env, NULL, 0) == 0x13B5)
+        || (gpu_name && strstr(gpu_name, "Mali") != NULL);
+    /* 1.10.3-async on Mali: force 2 compiler threads (Eai 2026-12-15) so
+     * shader compilation does not fight the Lazy JIT for CPU in open
+     * areas; the saved launcher value (4) no longer wins on this backend.
+     * System+Mali already forced 2. Other backends keep launcher choice. */
+    /* Mali (incl. PanVK, e.g. Mali-G57/MT6789): auto VRAM budget 2048 MiB
+     * instead of the d3dkmt auto 3072 MiB, to avoid Android memory
+     * pressure/swap. Manual launcher value (non-empty W64_VRAM_MB) wins. */
+    if (is_mali) {
+        const char *vram_env = getenv("W64_VRAM_MB");
+        if (!vram_env || !*vram_env) {
+            setenv("W64_VRAM_MB", "2048", 1);
+            w64_log("[d3dkmt] Mali auto VRAM budget capped at 2048 MiB (manual launcher value would win)");
+        }
+        /* Shorter speculative staging budget: demand compile holds
+         * compile_lock while filling the batch, so cap the extra stall
+         * a DXGI/render thread can see on a miss. Override/kill-switch:
+         * W64_JIT_STAGING_SPEC_MS=3 restores the old budget, 0 = demanded
+         * function only. */
+        if (!getenv("W64_JIT_STAGING_SPEC_MS")) {
+            setenv("W64_JIT_STAGING_SPEC_MS", "1", 1);
+            w64_log("[jit] Mali staging speculative budget 1 ms (W64_JIT_STAGING_SPEC_MS overrides)");
+        }
+    }
+    int force_threads2 = system_mali || (is_dxvk_1103 && is_mali);
+    int compiler_threads = force_threads2 ? 2 : ((sh_env && *sh_env) ? atoi(sh_env) : 2);
+    if (is_dxvk_1103 && is_mali)
+        w64_log("[dxvk] 1.10.3-async Mali profile: numCompilerThreads=2 forced (launcher shaders=%s)",
+                (sh_env && *sh_env) ? sh_env : "default");
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
 
@@ -1101,6 +1152,16 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     "dxvk.shrinkBindingSlots = True\n"
                     "d3d11.maxQueuedFrames = 1\n"
                     "d3d11.allowMapFlagNoWait = True\n");
+                /* dxgi.syncInterval=1 only at the 30 FPS cap (Eai
+                 * 2026-12-15): vsync-paced presents at 30; at 48/60 the
+                 * pacer owns timing and syncInterval would fight it.
+                 * W64_FPS_CAP is parsed here because fps_cap is only
+                 * computed later, after SDL window creation. */
+                { const char *fe = getenv("W64_FPS_CAP");
+                  if (fe && atoi(fe) == 30) {
+                      fprintf(cf, "dxgi.syncInterval = 1\n");
+                      w64_log("[dxvk] 1.10.3-async: dxgi.syncInterval=1 (FPS cap 30)");
+                  } }
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
