@@ -273,6 +273,9 @@ static void sw_ctx_flush(sw_ctx *c)
     c->start_us = AV_NOPTS_VALUE;
 }
 
+/* The launcher's render size, from runtime/src/user32.c: the movie is drawn at that size. */
+void w64_user32_screen(int *w, int *h);
+
 /* ------------------------------------------------------------------ */
 /* Video                                                               */
 /* ------------------------------------------------------------------ */
@@ -280,7 +283,9 @@ static void sw_ctx_flush(sw_ctx *c)
 struct mf_sw_video {
     sw_ctx c;
     AVFrame *frame;
-    uint32_t w, h;
+    uint32_t w, h;          /* decoded size (the stream's own) */
+    uint32_t ow, oh;        /* delivered size: what the game allocates and copies */
+    uint32_t scale;         /* whole downscale factor from w,h to ow,oh */
     uint32_t fps_num, fps_den;
     uint64_t duration_100ns;
     unsigned frames;
@@ -296,9 +301,10 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
 {
     mf_sw_video *v = (mf_sw_video *)calloc(1, sizeof(*v));
     if (!v) return NULL;
-    /* Frame threading on a phone: use every big core we are given, up to four, since two
-     * could not clear 1080p VC-1 at 60 fps on the Adreno 640 class SoC. Each thread holds
-     * one decoded frame (about 3 MB at 1080p), so four is still cheap. */
+    /* FFmpeg's VC-1 decoder declares no threading capability at all (libavcodec/vc1dec.c:
+     * AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY only), so the decoder clamps this back to one
+     * thread however many we ask for. The cost has to come out of the frame around the
+     * decode instead, which is what the delivered size below does. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int vthreads = ncpu >= 4 ? 4 : (ncpu >= 2 ? (int)ncpu : 2);
     if (sw_ctx_open(&v->c, fd, total_bytes, AVMEDIA_TYPE_VIDEO, "video", vthreads) < 0) {
@@ -316,6 +322,22 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
         mf_sw_video_close(v);
         return NULL;
     }
+    /* The movie is drawn through the launcher's render size, well under the stream's own
+     * 1920x1080, so hand the game frames at the size it actually draws: the VC-1 decode is
+     * unchanged, but the YUV->NV12 conversion, the copy the game makes through COM and the
+     * texture upload all cost a quarter at half the size. Whole factors only, so the aspect
+     * ratio is exact and nothing is distorted. */
+    {
+        int rw = 0, rh = 0;
+        w64_user32_screen(&rw, &rh);
+        (void)rw;
+        uint32_t want_h = rh > 0 ? (uint32_t)rh : 540u;
+        v->scale = 1u;
+        while (v->scale < 4u && (v->h / (v->scale * 2u)) >= want_h) v->scale *= 2u;
+    }
+    v->ow = (v->w / v->scale) & ~1u;
+    v->oh = (v->h / v->scale) & ~1u;
+
     AVRational fr = av_guess_frame_rate(v->c.fmt, st, NULL);
     if (fr.num > 0 && fr.den > 0 && fr.num <= 240 * fr.den) {
         v->fps_num = (uint32_t)fr.num;
@@ -328,28 +350,32 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
     if (st->duration > 0) dur = av_rescale_q(st->duration, st->time_base, (AVRational){1, 1000000});
     else dur = v->c.fmt->duration;
     if (dur > 0) v->duration_100ns = (uint64_t)dur * 10ull;
-    w64_log("[mf-sw] video: software VC-1 decode ready %ux%u @ %u/%u fps dur=%.2fs",
-            v->w, v->h, v->fps_num, v->fps_den, (double)dur / 1e6);
-    w64_log("[mf-sw] video: decode tuned threads=%d fast=1 loopfilter=skip nonref=%s",
+    w64_log("[mf-sw] video: software VC-1 decode ready %ux%u @ %u/%u fps dur=%.2fs, delivering %ux%u (1/%u)",
+            v->w, v->h, v->fps_num, v->fps_den, (double)dur / 1e6, v->ow, v->oh, v->scale);
+    w64_log("[mf-sw] video: decode threads=%d (ffmpeg vc1 decoder has no threading), fast=1 loopfilter=skip nonref=%s",
             v->c.dec->thread_count, v->c.dec->skip_frame == AVDISCARD_NONREF ? "skip" : "keep");
     return v;
 }
 
-uint32_t mf_sw_video_width(const mf_sw_video *v) { return v ? v->w : 0; }
-uint32_t mf_sw_video_height(const mf_sw_video *v) { return v ? v->h : 0; }
+uint32_t mf_sw_video_width(const mf_sw_video *v) { return v ? v->ow : 0; }
+uint32_t mf_sw_video_height(const mf_sw_video *v) { return v ? v->oh : 0; }
 uint32_t mf_sw_video_fps_num(const mf_sw_video *v) { return v ? v->fps_num : 0; }
 uint32_t mf_sw_video_fps_den(const mf_sw_video *v) { return v ? v->fps_den : 0; }
 uint64_t mf_sw_video_duration_100ns(const mf_sw_video *v) { return v ? v->duration_100ns : 0; }
 unsigned mf_sw_video_frames(const mf_sw_video *v) { return v ? v->frames : 0; }
 
-/* YUV420P -> NV12 (Y plane, then interleaved U/V), cropped to the frame's visible size. */
+/* YUV420P -> NV12 (Y plane, then interleaved U/V) at the delivered size: cropped to the frame's
+ * visible size and downscaled by v->scale. At scale 2 the luma is a 2x2 box average and the chroma
+ * averages the matching 4x4 luma area, which is what a 4:2:0 downsample by two is; the picture is
+ * drawn at that size anyway, so nothing is lost that the display would have shown. */
 static uint8_t *sw_frame_to_nv12(mf_sw_video *v, const AVFrame *f, size_t *out_len)
 {
-    uint32_t w = v->w, h = v->h;
-    if ((uint32_t)f->width < w) w = (uint32_t)f->width;
-    if ((uint32_t)f->height < h) h = (uint32_t)f->height;
-    w &= ~1u;
-    h &= ~1u;
+    uint32_t sw = v->w, sh = v->h;
+    if ((uint32_t)f->width < sw) sw = (uint32_t)f->width;
+    if ((uint32_t)f->height < sh) sh = (uint32_t)f->height;
+    uint32_t scale = v->scale ? v->scale : 1u;
+    uint32_t w = (sw / scale) & ~1u;
+    uint32_t h = (sh / scale) & ~1u;
     if (w == 0 || h == 0) return NULL;
 
     size_t len = (size_t)w * h * 3u / 2u;
@@ -357,26 +383,64 @@ static uint8_t *sw_frame_to_nv12(mf_sw_video *v, const AVFrame *f, size_t *out_l
     if (!buf) return NULL;
     uint8_t *dy = buf;
     uint8_t *duv = buf + (size_t)w * h;
+    const uint8_t *sy = f->data[0], *su = f->data[1], *sv = f->data[2];
+    const size_t sly = (size_t)f->linesize[0], slu = (size_t)f->linesize[1], slv = (size_t)f->linesize[2];
 
-    for (uint32_t y = 0; y < h; y++)
-        memcpy(dy + (size_t)y * w, f->data[0] + (size_t)y * (size_t)f->linesize[0], w);
+    if (scale == 1u) {
+        for (uint32_t y = 0; y < h; y++)
+            memcpy(dy + (size_t)y * w, sy + (size_t)y * sly, w);
 
-    const uint8_t *su = f->data[1], *sv = f->data[2];
-    for (uint32_t y = 0; y < h / 2u; y++) {
-        uint8_t *d = duv + (size_t)y * w;
-        const uint8_t *u = su + (size_t)y * (size_t)f->linesize[1];
-        const uint8_t *vv = sv + (size_t)y * (size_t)f->linesize[2];
-        /* Two chroma pairs per store: the per-byte version cost about a million scattered
-         * writes per 1080p frame, which at 60 fps is real time on a phone. */
-        uint32_t x = 0;
-        for (; x + 2u <= w / 2u; x += 2u) {
-            uint32_t p = (uint32_t)u[x] | ((uint32_t)vv[x] << 8)
-                       | ((uint32_t)u[x + 1u] << 16) | ((uint32_t)vv[x + 1u] << 24);
-            memcpy(d + (size_t)x * 2u, &p, sizeof p);
+        for (uint32_t y = 0; y < h / 2u; y++) {
+            uint8_t *d = duv + (size_t)y * w;
+            const uint8_t *u = su + (size_t)y * slu;
+            const uint8_t *vv = sv + (size_t)y * slv;
+            /* Two chroma pairs per store: the per-byte version cost about a million scattered
+             * writes per 1080p frame, which at 60 fps is real time on a phone. */
+            uint32_t x = 0;
+            for (; x + 2u <= w / 2u; x += 2u) {
+                uint32_t p = (uint32_t)u[x] | ((uint32_t)vv[x] << 8)
+                           | ((uint32_t)u[x + 1u] << 16) | ((uint32_t)vv[x + 1u] << 24);
+                memcpy(d + (size_t)x * 2u, &p, sizeof p);
+            }
+            for (; x < w / 2u; x++) {
+                d[x * 2u] = u[x];
+                d[x * 2u + 1u] = vv[x];
+            }
         }
-        for (; x < w / 2u; x++) {
-            d[x * 2u] = u[x];
-            d[x * 2u + 1u] = vv[x];
+    } else {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *r0 = sy + (size_t)(y * scale) * sly;
+            uint8_t *d = dy + (size_t)y * w;
+            if (scale == 2u) {
+                const uint8_t *r1 = r0 + sly;
+                for (uint32_t x = 0; x < w; x++)
+                    d[x] = (uint8_t)(((uint32_t)r0[x * 2u] + r0[x * 2u + 1u]
+                                    + r1[x * 2u] + r1[x * 2u + 1u] + 2u) >> 2);
+            } else {
+                for (uint32_t x = 0; x < w; x++) d[x] = r0[x * scale];
+            }
+        }
+
+        for (uint32_t y = 0; y < h / 2u; y++) {
+            uint8_t *d = duv + (size_t)y * w;
+            const uint8_t *u0 = su + (size_t)(y * scale) * slu;
+            const uint8_t *v0 = sv + (size_t)(y * scale) * slv;
+            if (scale == 2u) {
+                const uint8_t *u1 = u0 + slu, *v1 = v0 + slv;
+                for (uint32_t x = 0; x < w / 2u; x++) {
+                    uint32_t uu = ((uint32_t)u0[x * 2u] + u0[x * 2u + 1u]
+                                 + u1[x * 2u] + u1[x * 2u + 1u] + 2u) >> 2;
+                    uint32_t vv = ((uint32_t)v0[x * 2u] + v0[x * 2u + 1u]
+                                 + v1[x * 2u] + v1[x * 2u + 1u] + 2u) >> 2;
+                    d[x * 2u] = (uint8_t)uu;
+                    d[x * 2u + 1u] = (uint8_t)vv;
+                }
+            } else {
+                for (uint32_t x = 0; x < w / 2u; x++) {
+                    d[x * 2u] = u0[x * scale];
+                    d[x * 2u + 1u] = v0[x * scale];
+                }
+            }
         }
     }
     *out_len = len;
