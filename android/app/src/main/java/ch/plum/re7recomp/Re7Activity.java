@@ -317,6 +317,23 @@ public class Re7Activity extends SDLActivity {
              * surface showed as a quarter-screen picture. The game renders at sw x sh and
              * the blit into the surface does the upscale. */
             mSurface.getHolder().setFixedSize(viewW, viewH);
+            /* hp: force the SurfaceView itself to the display size, and log what the compositor
+             * really has (view, surface frame, parent layout, screen position). A surface whose
+             * buffer is the panel but which is displayed smaller shows up here. */
+            try {
+                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(dispW, dispH));
+                mSurface.post(new Runnable() {
+                    @Override public void run() {
+                        int[] loc = new int[2];
+                        mSurface.getLocationOnScreen(loc);
+                        Log.i("RE7Recomp", "surface view " + mSurface.getWidth() + "x" + mSurface.getHeight()
+                                + " at " + loc[0] + "," + loc[1]
+                                + " frame " + mSurface.getHolder().getSurfaceFrame()
+                                + " layout " + mLayout.getWidth() + "x" + mLayout.getHeight()
+                                + " display " + dispW + "x" + dispH);
+                    }
+                });
+            } catch (Throwable ignored) { }
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
             nativeSetenv("W64_SURFACE_SIZE", viewW + "x" + viewH);
         }
