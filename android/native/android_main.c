@@ -345,6 +345,16 @@ JNIEXPORT jstring JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetDxvkName(J
     return (*env)->NewStringUTF(env, hp_dxvk_backend_name());
 }
 
+/* Java-side numbers into the same stream the user copies: Java Log.i goes to logcat, which the
+ * log capture never reads. */
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeLog(JNIEnv *env, jclass cls, jstring msg)
+{
+    (void)cls;
+    if (!msg) return;
+    const char *s = (*env)->GetStringUTFChars(env, msg, NULL);
+    if (s) { w64_log("[java] %s", s); (*env)->ReleaseStringUTFChars(env, msg, s); }
+}
+
 static void pad_publish(void)
 {
     pthread_mutex_lock(&g_pad_mu);
