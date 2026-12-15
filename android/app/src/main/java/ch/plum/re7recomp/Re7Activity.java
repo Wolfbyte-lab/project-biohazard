@@ -142,6 +142,7 @@ public class Re7Activity extends SDLActivity {
     static native void nativeSetMouseSens(float sens);
     static native int nativeGetFpsTenths();
     static native String nativeGetDxvkName();
+    static native void nativeLog(String msg);
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -316,27 +317,62 @@ public class Re7Activity extends SDLActivity {
              * 1:1 at the view origin instead of being scaled up, which is why a 1280x576
              * surface showed as a quarter-screen picture. The game renders at sw x sh and
              * the blit into the surface does the upscale. */
+            mDispW = dispW; mDispH = dispH;
             mSurface.getHolder().setFixedSize(viewW, viewH);
             /* hp: force the SurfaceView itself to the display size, and log what the compositor
              * really has (view, surface frame, parent layout, screen position). A surface whose
              * buffer is the panel but which is displayed smaller shows up here. */
+            final int fDispW = dispW, fDispH = dispH;
             try {
                 mSurface.setLayoutParams(new RelativeLayout.LayoutParams(dispW, dispH));
                 mSurface.post(new Runnable() {
-                    @Override public void run() {
-                        int[] loc = new int[2];
-                        mSurface.getLocationOnScreen(loc);
-                        Log.i("RE7Recomp", "surface view " + mSurface.getWidth() + "x" + mSurface.getHeight()
-                                + " at " + loc[0] + "," + loc[1]
-                                + " frame " + mSurface.getHolder().getSurfaceFrame()
-                                + " layout " + mLayout.getWidth() + "x" + mLayout.getHeight()
-                                + " display " + dispW + "x" + dispH);
-                    }
+                    @Override public void run() { logSurfaceInfo("after-layout", fDispW, fDispH); }
                 });
-            } catch (Throwable ignored) { }
+                mSurface.postDelayed(new Runnable() {
+                    @Override public void run() { logSurfaceInfo("t+3s", fDispW, fDispH); }
+                }, 3000);
+            } catch (Throwable t0) { nativeLog("surface log setup failed: " + t0); }
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
             nativeSetenv("W64_SURFACE_SIZE", viewW + "x" + viewH);
         }
+    }
+
+    /* The numbers that decide whether the surface is composited smaller than the panel.
+     * They go through nativeLog because Java logging never reaches the copied log. */
+    private void logSurfaceInfo(String when, int dispW, int dispH) {
+        try {
+            int[] loc = new int[2];
+            mSurface.getLocationOnScreen(loc);
+            android.graphics.Rect fr = mSurface.getHolder().getSurfaceFrame();
+            String frame = (fr == null) ? "null" : (fr.width() + "x" + fr.height() + " at " + fr.left + "," + fr.top);
+            android.view.View decor = getWindow().getDecorView();
+            nativeLog("surface " + when
+                    + ": view " + mSurface.getWidth() + "x" + mSurface.getHeight()
+                    + " at " + loc[0] + "," + loc[1]
+                    + " frame " + frame
+                    + " layout " + mLayout.getWidth() + "x" + mLayout.getHeight()
+                    + " decor " + decor.getWidth() + "x" + decor.getHeight()
+                    + " display " + dispW + "x" + dispH);
+        } catch (Throwable t) {
+            nativeLog("surface " + when + ": failed " + t);
+        }
+    }
+
+    private int mDispW = 0, mDispH = 0;
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus || mSurface == null || mDispW == 0) return;
+        /* Something can resize the view after onCreate; put it back and say so. */
+        try {
+            if (mSurface.getWidth() != mDispW || mSurface.getHeight() != mDispH) {
+                nativeLog("surface re-apply: view was " + mSurface.getWidth() + "x" + mSurface.getHeight()
+                        + ", forcing " + mDispW + "x" + mDispH);
+                mSurface.setLayoutParams(new RelativeLayout.LayoutParams(mDispW, mDispH));
+                mSurface.requestLayout();
+            }
+        } catch (Throwable t) { nativeLog("surface re-apply failed: " + t); }
+        logSurfaceInfo("focus", mDispW, mDispH);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
