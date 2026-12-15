@@ -31,6 +31,7 @@ void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void* hp_wsi_set_window(void* window);
 int hp_wsi_has_window(void);
 void hp_wsi_set_screen(uint32_t w, uint32_t h);
+void hp_wsi_render_size(uint32_t* w, uint32_t* h);
 void hp_wsi_set_hz(uint32_t hz);
 void hp_wsi_pause(int paused, int wait_ms);
 void* hp_wsi_host_open(uint32_t w, uint32_t h);
@@ -663,6 +664,27 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (paused), and keeps the frame latency waitable object counting when DXVK skips a present
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
+/* The guest builds its swap chain at whatever size it believes the display is - 1920x1080 here -
+ * and then lays its whole frame out for that size, which is why clamping the chain afterwards
+ * leaves the UI and the 3D on a canvas twice the size of the target. Rewrite the guest's own
+ * DXGI_SWAP_CHAIN_DESC in its memory instead, so the chain is created at the launcher resolution
+ * and the guest's own idea of its display agrees with it. */
+extern "C" void hp_native_fix_sc_desc(uint64_t desc)
+{
+    if (!desc) return;
+    uint32_t* d = reinterpret_cast<uint32_t*>(uintptr_t(desc));
+    uint32_t w = d[0], h = d[1];
+    if (!w || !h) return;
+    uint32_t rw = 0, rh = 0;
+    hp_wsi_render_size(&rw, &rh);
+    if (!rw || !rh) return;
+    uint32_t cw = w > rw ? rw : w, ch = h > rh ? rh : h;
+    if (cw == w && ch == h) return;
+    d[0] = cw;
+    d[1] = ch;
+    w64_log("[dxgi] CreateSwapChain desc %ux%u rewritten to %ux%u (hp)", w, h, cw, ch);
+}
+
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
 static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
