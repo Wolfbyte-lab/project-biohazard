@@ -799,9 +799,14 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 if (act_ns > 1000000LL && act_ns < 250000000LL) {
                     static int64_t s_tgt_ns = -1;
                     if (s_tgt_ns < 0) {
-                        const char* e = getenv("W64_FPS_CAP");
+                        /* Same source as the pacer: HP_FPS_LIMIT override wins over
+                         * the launcher cap. Generic 1e9/cap so any cap (30/40/48/60)
+                         * gets its real target instead of falling back to 16.67 ms;
+                         * uncapped/invalid keeps the 60 fps target. */
+                        const char* ovr = getenv("HP_FPS_LIMIT");
+                        const char* e = (ovr && *ovr) ? ovr : getenv("W64_FPS_CAP");
                         int c = (e && *e) ? atoi(e) : 60;
-                        s_tgt_ns = (c == 30) ? 33333333LL : (c == 48) ? 20833333LL : 16666667LL;
+                        s_tgt_ns = (c >= 10 && c <= 240) ? (1000000000LL / c) : 16666667LL;
                     }
                     g_host.adpf_report_frame(act_ns, s_tgt_ns);
                 }

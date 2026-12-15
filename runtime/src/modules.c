@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 w64_module_t g_mods[W64_MAX_MODULES];
 int g_nmods;
@@ -68,23 +69,63 @@ static int map_module(w64_module_t *m, const char *gamedir)
     int fd = open(path, O_RDONLY);
     if (fd < 0) { w64_log("[mod] cannot open %s: %s", path, strerror(errno)); return -1; }
     struct stat st;
-    fstat(fd, &st);
-    uint8_t *f = malloc((size_t)st.st_size);
-    if (!f || read(fd, f, (size_t)st.st_size) != st.st_size) { close(fd); free(f); return -1; }
+    if (fstat(fd, &st) != 0 || st.st_size < 0x40) { close(fd); return -1; }
+    /* Boot: mmap the PE file instead of malloc+read of the whole ~141 MiB
+     * exe followed by a second memcpy of every section. Sections are
+     * copied straight out of the page cache; the mapping is dropped right
+     * after. Fallback keeps the old heap read (looped: a single read() may
+     * legally return short on FUSE storage). */
+    struct timespec map_t0, map_t1;
+    clock_gettime(CLOCK_MONOTONIC, &map_t0);
+    uint8_t *f = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    int f_is_mmap = f != MAP_FAILED;
+    if (f_is_mmap) {
+#ifdef MADV_WILLNEED
+        madvise(f, (size_t)st.st_size, MADV_WILLNEED);
+#endif
+#ifdef MADV_SEQUENTIAL
+        madvise(f, (size_t)st.st_size, MADV_SEQUENTIAL);
+#endif
+    } else {
+        f = malloc((size_t)st.st_size);
+        size_t got = 0;
+        while (f && got < (size_t)st.st_size) {
+            ssize_t r = read(fd, f + got, (size_t)st.st_size - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (!f || got != (size_t)st.st_size) { close(fd); free(f); return -1; }
+    }
     close(fd);
+#define FREE_PE_FILE() do { if (f_is_mmap) munmap(f, (size_t)st.st_size); else free(f); } while (0)
     uint32_t pe; memcpy(&pe, f + 0x3c, 4);
-    uint16_t magic; memcpy(&magic, f + pe + 24, 2);
-    if (memcmp(f + pe, "PE\0\0", 4) || magic != 0x20b) { w64_log("[mod] %s: not a PE32+ image", path); free(f); return -1; }
+    /* The file may be an exact-size mmap: a bogus e_lfanew must be
+     * rejected before any f + pe deref (SIGBUS past the mapping, where
+     * the old heap buffer merely over-read). */
+    if ((uint64_t)pe + 24 > (uint64_t)st.st_size) {
+        w64_log("[mod] %s: PE header offset %#x past file size %lld", path, pe, (long long)st.st_size);
+        FREE_PE_FILE(); return -1;
+    }
     uint16_t nsec, optsz; memcpy(&nsec, f + pe + 6, 2); memcpy(&optsz, f + pe + 20, 2);
+    if (optsz < 64 || (uint64_t)pe + 24 + optsz + (uint64_t)nsec * 40 > (uint64_t)st.st_size) {
+        w64_log("[mod] %s: PE optional/section headers past file size %lld", path, (long long)st.st_size);
+        FREE_PE_FILE(); return -1;
+    }
+    uint16_t magic; memcpy(&magic, f + pe + 24, 2);
+    if (memcmp(f + pe, "PE\0\0", 4) || magic != 0x20b) { w64_log("[mod] %s: not a PE32+ image", path); FREE_PE_FILE(); return -1; }
     const uint8_t *opt = f + pe + 24;
     uint64_t linked; memcpy(&linked, opt + 24, 8);
     uint32_t soi, hdrs, entry; memcpy(&soi, opt + 56, 4); memcpy(&hdrs, opt + 60, 4); memcpy(&entry, opt + 16, 4);
+    if ((uint64_t)hdrs > (uint64_t)st.st_size || hdrs > soi) {
+        w64_log("[mod] %s: PE headers size %#x out of bounds", path, hdrs);
+        FREE_PE_FILE(); return -1;
+    }
     uint64_t base = m->spec->base;
     void *img = mmap((void *)(uintptr_t)base, soi, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (img == MAP_FAILED || (uint64_t)(uintptr_t)img != base) {
         w64_log("[mod] cannot map %s at %#llx: %s", m->spec->name, (unsigned long long)base, strerror(errno));
-        free(f);
+        FREE_PE_FILE();
         return -1;
     }
     memcpy(img, f, hdrs);
@@ -93,9 +134,20 @@ static int map_module(w64_module_t *m, const char *gamedir)
         uint32_t vsz, va, rsz, raw;
         memcpy(&vsz, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsz, sh + 16, 4); memcpy(&raw, sh + 20, 4);
         uint32_t n = rsz < vsz || !vsz ? rsz : vsz;
-        if (raw && n) memcpy((uint8_t *)img + va, f + raw, n);
+        if (raw && n) {
+            if ((uint64_t)raw + n > (uint64_t)st.st_size || (uint64_t)va + n > soi) {
+                w64_log("[mod] %s: section %d raw %#x+%#x out of bounds", path, i, raw, n);
+                FREE_PE_FILE(); return -1;
+            }
+            memcpy((uint8_t *)img + va, f + raw, n);
+        }
     }
-    free(f);
+    FREE_PE_FILE();
+    clock_gettime(CLOCK_MONOTONIC, &map_t1);
+    w64_log("[boot] map_module %s file_bytes=%lld mmap=%d map_ms=%lld", m->spec->name,
+            (long long)st.st_size, f_is_mmap,
+            (long long)((map_t1.tv_sec - map_t0.tv_sec) * 1000 +
+                        (map_t1.tv_nsec - map_t0.tv_nsec) / 1000000));
     uint64_t optva = base + pe + 24;
     /* relocate to the lift base, exactly as tools/rebase.py did to the lifted copy */
     int64_t delta = (int64_t)(base - linked);
@@ -161,6 +213,7 @@ static int map_module(w64_module_t *m, const char *gamedir)
     m->mapped = 1;
     return 0;
 }
+#undef FREE_PE_FILE
 
 /* ---------------------------------------------------------------- exports */
 uint64_t w64_module_export(w64_module_t *m, const char *name)

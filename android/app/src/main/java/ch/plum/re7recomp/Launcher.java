@@ -58,7 +58,7 @@ public class Launcher extends Activity {
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
-    static final String PREF_VRAM_MB = "vram_mb";             // auto | 2048 | 3072 | 4096 | 6144; first-run default 2048 (0.4.7 Mali), saved value always respected
+    static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 2048 (0.4.7 Mali), saved value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
@@ -67,7 +67,7 @@ public class Launcher extends Activity {
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
-    private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
+    private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
     private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, jitPrecompileBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
@@ -307,7 +307,8 @@ public class Launcher extends Activity {
 
         String vram = p.getString(PREF_VRAM_MB, "2048");
         int vStr = R.string.vram_auto;
-        if ("2048".equals(vram)) vStr = R.string.vram_2g;
+        if ("1800".equals(vram)) vStr = R.string.vram_1800;
+        else if ("2048".equals(vram)) vStr = R.string.vram_2g;
         else if ("3072".equals(vram)) vStr = R.string.vram_3g;
         else if ("4096".equals(vram)) vStr = R.string.vram_4g;
         else if ("6144".equals(vram)) vStr = R.string.vram_6g;
@@ -319,6 +320,29 @@ public class Launcher extends Activity {
         else if (rumble == 2) rStr = R.string.rumble_phone;
         else if (rumble == 0) rStr = R.string.rumble_off;
         rumbleBtn.setText(getString(R.string.setting_rumble, getString(rStr)));
+    }
+
+    /** One-tap Mali Helio G99 preset (explicit tap only; never auto-applied,
+     *  so it never overrides an explicit user choice). Everything stays
+     *  adjustable afterwards in the normal setting buttons. */
+    private void applyMaliG99Preset() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        p.edit()
+            .putString(PREF_PRESET, "low")
+            .putString(PREF_RES, "540")
+            .putString(PREF_ASPECT, "full")
+            .putString(PREF_INTERLACED, "on")
+            .putString(PREF_DXVK_VER, "2.6.9")
+            .putString(PREF_DXVK_ASYNC, "gpl_async")
+            .putBoolean(PREF_TBDR_SAFE, true)
+            .putInt(PREF_FPS, 30)
+            .putString(PREF_SHADER_THREADS, "2")
+            .putString(PREF_VRAM_MB, "1800")
+            .putBoolean(PREF_FPS_HUD, true)
+            .putBoolean(PREF_RES_IDX_FIX, true)
+            .apply();
+        updateSettingButtons();
+        if (status != null) status.setText(R.string.mali_g99_preset_applied);
     }
 
     private void cycleDriver() {
@@ -570,8 +594,10 @@ public class Launcher extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        if (!isTaskRoot() && Intent.ACTION_MAIN.equals(getIntent().getAction())
-                && getIntent().hasCategory(Intent.CATEGORY_LAUNCHER)) {
+        Intent launchIntent = getIntent();
+        if (!isTaskRoot() && launchIntent != null
+                && Intent.ACTION_MAIN.equals(launchIntent.getAction())
+                && launchIntent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
             finish();
             return;
         }
@@ -643,6 +669,14 @@ public class Launcher extends Activity {
         row.addView(packBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f));
         row.addView(cancelBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         col.addView(row);
+
+        maliPresetBtn = new Button(this);
+        maliPresetBtn.setText(R.string.btn_mali_g99_preset);
+        maliPresetBtn.setOnClickListener(v -> applyMaliG99Preset());
+        LinearLayout.LayoutParams maliLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        maliLp.topMargin = dp(8);
+        col.addView(maliPresetBtn, maliLp);
 
         LinearLayout settingsRow1 = new LinearLayout(this);
         settingsRow1.setOrientation(LinearLayout.HORIZONTAL);
@@ -854,7 +888,7 @@ public class Launcher extends Activity {
         vramBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_VRAM_MB, "2048");
-            String next = "auto".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
+            String next = "auto".equals(cur) ? "1800" : "1800".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
                     : "3072".equals(cur) ? "4096" : "4096".equals(cur) ? "6144" : "auto";
             p.edit().putString(PREF_VRAM_MB, next).apply();
             updateSettingButtons();
@@ -941,7 +975,8 @@ public class Launcher extends Activity {
         sv.addView(col);
         setContentView(sv);
         refresh();
-        if (getIntent().getBooleanExtra("autostart", false) && GameImporter.installed(gameDir(this))) {
+        if (launchIntent != null && launchIntent.getBooleanExtra("autostart", false)
+                && GameImporter.installed(gameDir(this))) {
             startGame();
         }
     }
@@ -1100,6 +1135,11 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
+        /* Defensive: a result Intent without extras has been seen to
+           NPE in framework result delivery (Bundle.getString on null).
+           Normalize to an empty extras Bundle; reads below already
+           null-check data/getData. */
+        if (data != null && data.getExtras() == null) data.putExtras(new Bundle());
         super.onActivityResult(req, res, data);
         if (req == EXPORT_LOG && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();

@@ -18,6 +18,8 @@
 #include <unistd.h>
 #include <wctype.h>
 #ifdef __ANDROID__
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
@@ -1432,6 +1434,60 @@ static void mf_CreateByteStream_(CPU *c)
     wr64(out_pp, (uint64_t)(uintptr_t)bs);
     RET(0);
 }
+#ifdef __ANDROID__
+/* MP4 override for ASF/WMV FMVs: Android cannot decode WMV, but the existing
+ * AMediaCodec path plays MP4/H.264. The guest hands us an anonymous memory
+ * stream (extracted from the .pak, no filename), so the stream is identified
+ * by FNV-1a64 of its first 64 KiB (and by total size when the IStream can
+ * report it). A user-supplied conversion placed at
+ *   <userdir>/videos_mp4/<hash16>.mp4   (or <size>.mp4)
+ * is validated (regular file, size cap, ftyp signature) and handed to the
+ * real decoder. Candidate names are generated internally (hex/digits only),
+ * so no path traversal is possible. Any miss/failure keeps the shim. */
+static uint64_t mf_fnv1a64_update(uint64_t h, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+static mf_vid_t *mf_try_mp4_override(uint64_t hash, uint64_t stream_size, void *reader_ptr)
+{
+    const char *kill = getenv("HP_MF_MP4_OVERRIDE");
+    if (kill && strcmp(kill, "0") == 0) return NULL;
+    if (!w64_userdir[0]) return NULL;
+    char names[2][40];
+    int nnames = 0;
+    snprintf(names[nnames++], sizeof names[0], "%016llx.mp4", (unsigned long long)hash);
+    if (stream_size > 0)
+        snprintf(names[nnames++], sizeof names[0], "%llu.mp4", (unsigned long long)stream_size);
+    for (int i = 0; i < nnames; i++) {
+        char path[1400];
+        snprintf(path, sizeof path, "%s/videos_mp4/%s", w64_userdir, names[i]);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st;
+        uint8_t sig[12] = { 0 };
+        int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                 st.st_size > 64 && st.st_size <= (512ll << 20) &&
+                 pread(fd, sig, sizeof sig, 0) == (ssize_t)sizeof sig &&
+                 memcmp(sig + 4, "ftyp", 4) == 0;
+        if (!ok) {
+            w64_log("[mf-codec] reader %p: MP4 override %s rejected (not regular/ftyp/size)", reader_ptr, names[i]);
+            close(fd);
+            continue;
+        }
+        w64_log("[mf-codec] reader %p: MP4 override hit %s (%.2f MiB), using AMediaCodec",
+                reader_ptr, names[i], (double)st.st_size / (1024.0 * 1024.0));
+        mf_vid_t *vid = mf_vid_open_fd(fd, (uint64_t)st.st_size, reader_ptr);
+        if (vid) return vid; /* vid owns fd, same as buffered path */
+        close(fd);
+        w64_log("[mf-codec] reader %p: MP4 override %s failed to decode, shim fallback", reader_ptr, names[i]);
+        return NULL;
+    }
+    w64_log("[mf-codec] reader %p: MP4 override miss (place conversion at user/videos_mp4/%s), shim fallback",
+            reader_ptr, names[0]);
+    return NULL;
+}
+#endif
 static void mf_CreateSourceReader_(CPU *c)
 {
     pthread_once(&g_mf_once, mf_init_vtables);
@@ -1467,6 +1523,9 @@ static void mf_CreateSourceReader_(CPU *c)
                 uint64_t *pos_out = (uint64_t *)calloc(2, sizeof(uint64_t));
                 uint32_t *got_out = (uint32_t *)calloc(2, sizeof(uint32_t));
                 uint64_t total = 0;
+                uint64_t stream_size = 0, first_hash = 14695981039346656037ull;
+                uint32_t hashed = 0;
+                int seek_failed = 0;
                 uint8_t hdr[16] = { 0 };
                 uint32_t hdr_filled = 0;
                 int skipped_asf = 0;
@@ -1478,33 +1537,61 @@ static void mf_CreateSourceReader_(CPU *c)
                     if (is_istream) {
                         /* IStream::Seek(this, 0, STREAM_SEEK_SET=0, &pos) -> slot 5 */
                         uint64_t seek_fn = rd64(gvt + 5 * 8);
-                        if (seek_fn) w64_call(c, seek_fn, 4, guest_obj, 0ull, 0ull, (uint64_t)(uintptr_t)pos_out);
+                        if (seek_fn) {
+                            /* STREAM_SEEK_END=2 first: total size identifies the
+                             * stream for the MP4 override; then rewind. */
+                            *pos_out = 0;
+                            int32_t shr = (int32_t)w64_call(c, seek_fn, 4, guest_obj, 0ull, 2ull, (uint64_t)(uintptr_t)pos_out);
+                            if (shr >= 0 && *pos_out > 0 && *pos_out <= (512ull << 20)) stream_size = *pos_out;
+                            /* The END probe moved the position: rewind must
+                             * succeed or every read below sees EOF (wrong
+                             * hash, empty buffer). Retry once, then give
+                             * up to the shim instead of misidentifying. */
+                            int32_t rhr = (int32_t)w64_call(c, seek_fn, 4, guest_obj, 0ull, 0ull, (uint64_t)(uintptr_t)pos_out);
+                            if (rhr < 0)
+                                rhr = (int32_t)w64_call(c, seek_fn, 4, guest_obj, 0ull, 0ull, (uint64_t)(uintptr_t)pos_out);
+                            if (rhr < 0) {
+                                seek_failed = 1;
+                                w64_log("[mf-codec] reader %p: IStream rewind failed hr=0x%08x, shim fallback",
+                                        (void *)sr, (uint32_t)rhr);
+                            }
+                        }
                     } else {
                         /* IMFByteStream::SetCurrentPosition(this, 0) -> slot 10 */
                         uint64_t seek_fn = rd64(gvt + 10 * 8);
                         if (seek_fn) w64_call(c, seek_fn, 2, guest_obj, 0ull);
                     }
                     uint64_t read_fn = rd64(gvt + (is_istream ? 3 * 8 : 5 * 8));
-                    while (read_fn && total < (512ull << 20)) {
+                    while (!seek_failed && read_fn && total < (512ull << 20)) {
                         *got_out = 0;
                         int32_t hr = (int32_t)w64_call(c, read_fn, 4, guest_obj,
                                                        (uint64_t)(uintptr_t)chunk, 262144ull,
                                                        (uint64_t)(uintptr_t)got_out);
                         uint32_t got = *got_out;
                         if (got == 0 || hr < 0) break;
+                        /* Accumulate the override hash over exactly the
+                         * first 64 KiB, across short reads too. */
+                        if (hashed < 65536) {
+                            uint32_t take = got < (65536 - hashed) ? got : (65536 - hashed);
+                            first_hash = mf_fnv1a64_update(first_hash, chunk, take);
+                            hashed += take;
+                        }
                         if (hdr_filled < 16) {
                             uint32_t take = got < (16 - hdr_filled) ? got : (16 - hdr_filled);
                             memcpy(hdr + hdr_filled, chunk, take);
                             hdr_filled += take;
                             if (hdr_filled == 16 && memcmp(hdr, asf_guid, 16) == 0) {
                                 /* ASF/WMV: Android has no ASF extractor or VC-1/WMA decoder
-                                 * in this path (decoded=0 in every attempt). Skip straight
-                                 * to the shim placeholder instead of buffering the whole
-                                 * 61-119 MiB video first. */
+                                 * in this path (decoded=0 in every attempt). Skip buffering
+                                 * the whole 61-119 MiB video; keep reading/discarding
+                                 * only until the 64 KiB override hash is complete. */
                                 skipped_asf = 1;
                                 total = 0;
-                                break;
                             }
+                        }
+                        if (skipped_asf) {
+                            if (hashed >= 65536 || hr == 1 /* S_FALSE */) break;
+                            continue; /* discard, never write to the tmp fd */
                         }
                         uint32_t off = 0;
                         while (off < got) {
@@ -1526,12 +1613,16 @@ static void mf_CreateSourceReader_(CPU *c)
                             hdr[0], hdr[1], hdr[2], hdr[3],
                             isprint(hdr[4]) ? hdr[4] : '.', isprint(hdr[5]) ? hdr[5] : '.',
                             isprint(hdr[6]) ? hdr[6] : '.', isprint(hdr[7]) ? hdr[7] : '.');
+                    if (hdr_filled >= 8 && memcmp(hdr + 4, "ftyp", 4) == 0)
+                        w64_log("[mf-codec] reader %p: MP4 ftyp signature, direct AMediaCodec", (void *)sr);
                     sr->vid = mf_vid_open_fd(fd, total, sr);
                     if (!sr->vid) close(fd);
                 } else if (skipped_asf) {
-                    w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
-                            (void *)sr);
                     close(fd);
+                    if (hashed > 0) sr->vid = mf_try_mp4_override(first_hash, stream_size, sr);
+                    if (!sr->vid)
+                        w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
+                                (void *)sr);
                 } else {
                     w64_log("[mf-codec] reader %p: stream empty/short (%llu bytes), using shim fallback",
                             (void *)sr, (unsigned long long)total);
@@ -1603,14 +1694,13 @@ static uint64_t re2_vram_budget_bytes(void)
         if (mb >= 1024 && mb <= 16384)
             return (uint64_t)mb << 20;
     }
-    long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
-    uint64_t ram = (pages > 0 && ps > 0) ? (uint64_t)pages * (uint64_t)ps : (8ull << 30);
-    /* Keep 8 GB Android devices safely below LMK kill thresholds (3 GiB VRAM budget)
-     * while 12-24 GB devices get up to 8 GiB. */
-    uint64_t vram = (ram <= (9ull << 30)) ? (3ull << 30) : (ram / 2);
-    if (vram < (2ull << 30)) vram = 2ull << 30;
-    if (vram > (8ull << 30)) vram = 8ull << 30;
-    return vram;
+    /* Auto budget cap 1800 MiB (Eai isolated test 2026-12-15): PanVK on
+     * Mali-G57 reports ~2.24 GiB real budget; reporting 3072 MiB let RE
+     * Engine over-allocate textures past the physical limit, collapsing
+     * FPS on area transitions. VK_EXT_memory_budget is not accessible
+     * here (no Vulkan device in this layer), so the fixed 1800 MiB cap
+     * (~75% of 2.24 GiB) is used. Manual W64_VRAM_MB above still wins. */
+    return 1800ull << 20;
 }
 static void setupdi_GetClassDevsW_(CPU *c)
 {

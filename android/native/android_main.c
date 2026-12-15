@@ -956,6 +956,22 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         gpl_on = 0;
         w64_log("[android] GPL disabled by driver preflight (no VK_EXT_graphics_pipeline_library); async pipeline compile fallback");
     }
+    /* Mali/PanVK + 2.6.9-gplall: GPL off (Eai request 2026-12-15).
+     * enableGraphicsPipelineLibrary=Auto + gplAsyncCache=True grow the
+     * pipeline cache (~7 MB in his log) and weigh on PanVK after some
+     * minutes; async pipeline compile stays on without GPL. Mali scope:
+     * vendor 0x13B5 (System preflight) or detected GPU name (PanVK path
+     * does not set the vendor env). Resolution/swapchain/VRAM untouched. */
+    const char *gpu_name = re2GetDetectedGpu();
+    const char *vendor_pre = getenv("RE2_VK_VENDOR_ID");
+    int is_mali_gpu = (vendor_pre && strtol(vendor_pre, NULL, 0) == 0x13B5)
+        || (gpu_name && strstr(gpu_name, "Mali") != NULL);
+    int mali_269_no_gpl = is_dxvk_269 && is_mali_gpu;
+    if (mali_269_no_gpl && gpl_on) {
+        gpl_on = 0;
+        w64_log("[dxvk] Mali 2.6.9: GPL off (enableGraphicsPipelineLibrary=False, gplAsyncCache=False, dxvk.useEarlyDiscard=True, enableAsync=%s)",
+                async_on ? "True" : "False");
+    }
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
     setenv("DXVK_GPLASYNCCACHE", (is_dxvk_269 && async_on && gpl_on) ? "1" : "0", 1);
     /* System (stock) driver on ARM Mali (vendor 0x13B5, from vk_driver
@@ -964,8 +980,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vendor_env = getenv("RE2_VK_VENDOR_ID");
     int system_mali = getenv("RE2_VK_SYSTEM") && atoi(getenv("RE2_VK_SYSTEM")) != 0
         && vendor_env && strtol(vendor_env, NULL, 0) == 0x13B5;
+    const char *vram_manual_env = getenv("W64_VRAM_MB");
+    int vram_manual = vram_manual_env && *vram_manual_env;
     if (system_mali) {
-        setenv("W64_VRAM_MB", "2048", 1);
+        if (!vram_manual) setenv("W64_VRAM_MB", "1800", 1);
         char mp[1200], cp[1200];
         snprintf(mp, sizeof mp, "%s/.system_boot_incomplete", w64_userdir);
         if (access(mp, F_OK) == 0) {
@@ -977,8 +995,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             w64_log("[dxvk] System+Mali: previous boot incomplete, vk_pipeline.cache cleared");
         }
         FILE *mf = fopen(mp, "w"); if (mf) fclose(mf);
-        w64_log("[dxvk] System+Mali (0x13B5): VRAM cap 2048 MB, compilerThreads=2, tearFree=False, disableMsaa=True, tbdrSafe=%s",
-                tbdr_safe ? "on" : "off");
+        w64_log("[dxvk] System+Mali (0x13B5): VRAM cap %s MB, compilerThreads=2, tearFree=False, disableMsaa=True, tbdrSafe=%s",
+                vram_manual ? vram_manual_env : "1800", tbdr_safe ? "on" : "off");
     }
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
     int compiler_threads = system_mali ? 2 : ((sh_env && *sh_env) ? atoi(sh_env) : 2); /* Mali default: 2 compiler threads leave big cores to the game/JIT; launcher choice still wins */
@@ -1055,25 +1073,50 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * framepacer/minSwapchainLatency at all, and an unknown or
                  * low-latency pacing mode is a crash risk on Mali.
                  * framePace pinned to the safe "max-frame-latency" (the
-                 * gplall default since 2.6.8; "low-latency" can crash on
-                 * mobile GPUs without 64-bit timestamps).
-                 * minSwapchainLatency is a BOOL in DXVK, not a count: the
-                 * old code wrote the FrameQ integer (2/3 = undefined parse).
-                 * True only at FrameQ=1 (minimum swapchain images, the
-                 * proven default path); FrameQ 2/3 keep the extra image
-                 * their deeper queue can use. */
+                 * gplall default since 2.6.8) EXCEPT on Mali/PanVK, where
+                 * Eai requested (2026-12-15) "low-latency" +
+                 * minSwapchainLatency=False: with True the CPU blocks
+                 * waiting on the GPU, stalling XAudio2 and the Lazy JIT.
+                 * Both values verified against the gplall fork docs
+                 * (framePace is a quoted string; minSwapchainLatency is a
+                 * BOOL, not a count -- the old code wrote the FrameQ
+                 * integer, an undefined parse). Risk noted: low-latency
+                 * pacing can misbehave on mobile GPUs without 64-bit
+                 * timestamps; the on-phone test decides. Non-Mali keeps
+                 * max-frame-latency and True only at FrameQ=1 (minimum
+                 * swapchain images); FrameQ 2/3 keep the extra image
+                 * their deeper queue can use. dxvk.conf keys only --
+                 * ResizeBuffers/resolution/swapchain creation untouched. */
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = %s\n"
                     "dxvk.enableAsync = %s\n"
                     "dxvk.gplAsyncCache = %s\n"
                     "dxvk.numCompilerThreads = %d\n"
-                    "dxvk.framePace = \"max-frame-latency\"\n"
+                    "dxvk.framePace = \"%s\"\n"
                     "dxvk.minSwapchainLatency = %s\n",
                     gpl_on ? "Auto" : "False",
                     async_on ? "True" : "False",
                     (async_on && gpl_on) ? "True" : "False",
                     compiler_threads,
-                    frame_q == 1 ? "True" : "False");
+                    is_mali_gpu ? "low-latency" : "max-frame-latency",
+                    (!is_mali_gpu && frame_q == 1) ? "True" : "False");
+                if (is_mali_gpu)
+                    w64_log("[dxvk] Mali 2.6.9: framePace=low-latency minSwapchainLatency=False");
+                /* Real key is dxvk.useEarlyDiscard (DxvkOptions), not
+                 * d3d11.*; same key already emitted for 1.10.3 above. */
+                if (mali_269_no_gpl)
+                    fprintf(cf, "dxvk.useEarlyDiscard = True\n");
+                /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
+                 * cap reported device/shared memory so texture streaming
+                 * stays under the real PanVK budget. Auto only -- a manual
+                 * launcher VRAM choice wins and emits no cap. Not a hard
+                 * allocation cap; the d3dkmt budget cap is the other half. */
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = 1024\n");
+                    w64_log("[dxvk] 2.6.9 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=1024");
+                }
             } else if (is_dxvk_1103) {
                 /* 1.10.3+async (dxvk-async fork): only keys that branch
                  * supports. No GPL keys (no enableGraphicsPipelineLibrary /
@@ -1106,8 +1149,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             setenv("DXVK_CONFIG_FILE", confp, 0);
             w64_log("[dxvk] conf: backend=%s frameQ=%d framePace=%s minSwapchainLatency=%s",
                     hp_dxvk_backend_name(), frame_q,
-                    is_dxvk_269 ? "max-frame-latency" : "(not emitted)",
-                    is_dxvk_269 ? (frame_q == 1 ? "True" : "False") : "(not emitted)");
+                    is_dxvk_269 ? (is_mali_gpu ? "low-latency" : "max-frame-latency") : "(not emitted)",
+                    is_dxvk_269 ? ((!is_mali_gpu && frame_q == 1) ? "True" : "False") : "(not emitted)");
         }
     }
 

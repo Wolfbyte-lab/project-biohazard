@@ -159,8 +159,20 @@ fn load_cache_file(
             return LoadResult::empty("open_error", file_len, format!("{e}"));
         }
     };
+    // Sequential-access hint: the whole file is read front to back exactly
+    // once (~176 MiB / 85k records on the target device, FUSE storage).
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            0,
+            0,
+            libc::POSIX_FADV_SEQUENTIAL | libc::POSIX_FADV_WILLNEED,
+        );
+    }
     // Buffered reads: per-record read_exact on a raw File costs ~3 syscalls/record.
-    let mut f = BufReader::with_capacity(1024 * 1024, file);
+    let mut f = BufReader::with_capacity(4 * 1024 * 1024, file);
     let mut hdr = [0u8; 24];
     if let Err(e) = f.read_exact(&mut hdr) {
         let reason = if file_len == 0 { "empty" } else { "short_header" };
@@ -197,29 +209,36 @@ fn load_cache_file(
     let mut kept_raw: Vec<u8> = Vec::new();
     let mut stop_reason = "eof";
     let mut rec_hdr = [0u8; 24];
-    // Batch-emit in ~16 MiB chunks to bound peak RAM while keeping mprotect count minimal.
-    let mut pending_meta: Vec<(u64, u32)> = Vec::new();
-    let mut pending_code: Vec<Vec<u8>> = Vec::new();
-    let mut pending_bytes = 0usize;
-    let flush_batch = |meta: &mut Vec<(u64, u32)>,
-                       code: &mut Vec<Vec<u8>>,
-                       bytes: &mut usize,
+    // Batch-emit in ~16 MiB chunks to bound peak RAM while keeping mprotect
+    // count minimal. Pending code lives in ONE reused blob (meta carries
+    // offset+len) instead of a fresh Vec per record: 85k allocations and
+    // copies saved on the warm-boot path. Scratch buffers below are reused
+    // the same way.
+    let mut pending_meta: Vec<(u64, u32, usize, usize)> = Vec::new();
+    let mut pending_blob: Vec<u8> = Vec::with_capacity(16 * 1024 * 1024);
+    let mut rel_buf: Vec<u8> = Vec::new();
+    let mut code_buf: Vec<u8> = Vec::new();
+    let mut relocs: Vec<(u32, u16)> = Vec::new();
+    let flush_batch = |meta: &mut Vec<(u64, u32, usize, usize)>,
+                       blob: &mut Vec<u8>,
                        loaded: &mut usize| -> bool {
-        if code.is_empty() {
+        if meta.is_empty() {
             return true;
         }
-        let slices: Vec<&[u8]> = code.iter().map(|v| v.as_slice()).collect();
+        let slices: Vec<&[u8]> = meta
+            .iter()
+            .map(|&(_, _, off, len)| &blob[off..off + len])
+            .collect();
         let Ok(ptrs) = arena.emit_batch(&slices) else {
             return false;
         };
-        for ((va, flags), ptr) in meta.drain(..).zip(ptrs.into_iter()) {
+        for ((va, flags, _, _), ptr) in meta.drain(..).zip(ptrs.into_iter()) {
             let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
             let has_eh = (flags & FLAG_EH) != 0;
             nt_table.insert_tagged(va, func, has_eh);
             *loaded += 1;
         }
-        code.clear();
-        *bytes = 0;
+        blob.clear();
         true
     };
 
@@ -242,12 +261,12 @@ fn load_cache_file(
             stop_reason = "bad_record_size";
             break;
         }
-        let mut rel_buf = vec![0u8; reloc_count * 8];
+        rel_buf.resize(reloc_count * 8, 0);
         if f.read_exact(&mut rel_buf).is_err() {
             stop_reason = "truncated_tail";
             break;
         }
-        let mut code_buf = vec![0u8; code_len];
+        code_buf.resize(code_len, 0);
         if f.read_exact(&mut code_buf).is_err() {
             stop_reason = "truncated_tail";
             break;
@@ -260,14 +279,21 @@ fn load_cache_file(
         }
         // Keep the unpatched bytes aside; only records that patch cleanly may
         // enter kept_raw (compaction must never perpetuate a poison record).
-        let raw_code = if skip_existing { Some(code_buf.clone()) } else { None };
-        let mut relocs = Vec::with_capacity(reloc_count);
+        // Append first, truncate back on patch failure -- no per-record clone.
+        let kept_mark = kept_raw.len();
+        if skip_existing {
+            kept_raw.extend_from_slice(&rec_hdr);
+            kept_raw.extend_from_slice(&rel_buf);
+            kept_raw.extend_from_slice(&code_buf);
+        }
+        relocs.clear();
         for i in 0..reloc_count {
             let off = u32::from_le_bytes(rel_buf[i * 8..i * 8 + 4].try_into().unwrap());
             let id = u16::from_le_bytes(rel_buf[i * 8 + 4..i * 8 + 6].try_into().unwrap());
             relocs.push((off, id));
         }
         if let Err(e) = patch_relocs(&mut code_buf, &relocs) {
+            kept_raw.truncate(kept_mark);
             // Framing is intact, so the next record offset is known exactly:
             // skip this record and keep loading instead of hiding the rest.
             skipped_patch += 1;
@@ -278,16 +304,10 @@ fn load_cache_file(
             continue;
         }
         valid_len += rec_len;
-        if let Some(raw) = raw_code {
-            kept_raw.extend_from_slice(&rec_hdr);
-            kept_raw.extend_from_slice(&rel_buf);
-            kept_raw.extend_from_slice(&raw);
-        }
-        pending_bytes += code_buf.len();
-        pending_meta.push((va, flags));
-        pending_code.push(code_buf);
-        if pending_bytes >= 16 * 1024 * 1024
-            && !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded)
+        pending_meta.push((va, flags, pending_blob.len(), code_buf.len()));
+        pending_blob.extend_from_slice(&code_buf);
+        if pending_blob.len() >= 16 * 1024 * 1024
+            && !flush_batch(&mut pending_meta, &mut pending_blob, &mut loaded)
         {
             return LoadResult {
                 header_ok: true,
@@ -304,7 +324,7 @@ fn load_cache_file(
             };
         }
     }
-    if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
+    if !flush_batch(&mut pending_meta, &mut pending_blob, &mut loaded) {
         return LoadResult {
             header_ok: true,
             loaded,

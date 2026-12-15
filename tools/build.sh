@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-shot Dual-Mode Android APK build for RE Engine (2019) (arm64-v8a):
-#   tools/build.sh --lazy                                  -> out/ProjectBiohazard-Android-Lazy-<ver>.apk
+#   tools/build.sh --lazy                                  -> out/project-biohazard-v<ver>-b<code>-<hash>.apk
 #   tools/build.sh --aot <game dir | ZIP | re7.exe> [opts] -> out/ProjectBiohazard-Android-AOT-<ver>.apk
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -139,14 +139,18 @@ export RE2_LAZY_JIT=1
 echo "sdk.dir=$SDK" > android/local.properties
 (cd android && sh ./gradlew -q --no-daemon assembleRelease)
 VER=$(grep -o 'versionName = "[^"]*"' android/app/build.gradle.kts | cut -d'"' -f2)
+CODE=$(grep -o 'versionCode = [0-9]*' android/app/build.gradle.kts | grep -o '[0-9]*')
+HASH=$(printf '%s' "${GITHUB_SHA:-}" | cut -c1-7)
+[ -n "$HASH" ] || HASH=$(git rev-parse --short=7 HEAD 2>/dev/null || echo local)
 mkdir -p out
 RAW="android/app/build/outputs/apk/release/app-release.apk"
 ALIGNED="$ROOT/work/re2-aligned.apk"
 if [ "$MODE" = "aot" ]; then
-  OUT="out/ProjectBiohazard-Android-AOT-$VER.apk"
+  OUT="out/project-biohazard-aot-v$VER-b$CODE-$HASH.apk"
 else
-  OUT="out/ProjectBiohazard-Android-Lazy-$VER.apk"
+  OUT="out/project-biohazard-v$VER-b$CODE-$HASH.apk"
 fi
+echo "APK_BASENAME=$(basename "$OUT" .apk)" >> "${GITHUB_ENV:-/dev/null}"
 "$BT/zipalign" -f -P 16 4 "$RAW" "$ALIGNED"
 "$BT/apksigner" sign --ks "$RE2_KEYSTORE" --ks-pass "pass:$RE2_KEYSTORE_PASSWORD" \
   --ks-key-alias "$RE2_KEY_ALIAS" --key-pass "pass:$RE2_KEY_PASSWORD" \

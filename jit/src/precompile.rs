@@ -450,7 +450,35 @@ fn worker(
 // Spawn with auto-gate
 // ---------------------------------------------------------------------------
 
+/// Entry point: the auto-gate includes scanning stale cache files for the
+/// demand manifest (reloc validation over potentially several ~176 MiB
+/// files on FUSE storage). That scan used to run synchronously inside
+/// w64_jit_init, delaying the game entry even when precompilation then
+/// turned out to be off (reason=no_manifest / warm_cache). Run the whole
+/// gate on a short-lived spawner thread so boot never waits for it; the
+/// workers themselves are unchanged. A re-init during the scan is caught
+/// by the generation check before workers spawn (and again in workers).
 pub fn maybe_spawn(
+    eng: &'static JitEngine,
+    pe: Arc<MappedPe>,
+    cache_dir: String,
+    cache_path: Option<PathBuf>,
+    pe_sha16: String,
+    pe_size: u64,
+    loaded: usize,
+    gen: u64,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("jit-pre-spawn".to_string())
+        .spawn(move || {
+            maybe_spawn_inner(eng, pe, cache_dir, cache_path, pe_sha16, pe_size, loaded, gen)
+        });
+    if let Err(e) = spawned {
+        eprintln!("[jit-pre] off reason=spawn_gate_failed err={e}");
+    }
+}
+
+fn maybe_spawn_inner(
     eng: &'static JitEngine,
     pe: Arc<MappedPe>,
     cache_dir: String,
@@ -534,6 +562,10 @@ pub fn maybe_spawn(
         manifest_name,
         entries,
     });
+    if eng.pre_gen.load(Ordering::Relaxed) != gen {
+        eprintln!("[jit-pre] off reason=reinit_during_scan");
+        return;
+    }
     for idx in 0..threads {
         let pe = Arc::clone(&pe);
         let run_thread = Arc::clone(&run);
