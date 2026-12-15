@@ -402,14 +402,14 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-/* Resize lock (resIdxFix): the engine creates the swapchain at its internal
- * 1920x1080 enum value and ResizeBuffers alternates 1920x1080 <-> launcher
- * size during boot/transitions (proven in 2026-12-15 logs; the presenter
- * already clamps the real buffer to the launcher size). When resIdxFix is on,
- * pin CreateSwapChain/ResizeBuffers to W64_RENDER_SIZE so the redundant
- * 1080p resizes never recreate buffers. Kill-switch: HP_RESIZE_LOCK=0.
- * Only the exact 1920x1080 engine value is rewritten; any other size the
- * engine asks for (menu/loading/cutscene) passes through untouched. */
+/* Resize lock (OPT-IN, default OFF since 0.4.9 regression report): the engine
+ * creates the swapchain at its internal 1920x1080 enum value and
+ * ResizeBuffers alternates 1920x1080 <-> launcher size during
+ * boot/transitions, ENDING at 1920x1080 in the 2026-12-15 logs where the
+ * image filled the screen. Pinning every 1920x1080 to the launcher size
+ * changed that final buffer size and the small-image bug returned on the
+ * owner's phone, so the pin is no longer default: only HP_RESIZE_LOCK=1
+ * enables it. Default path is byte-for-byte the pre-0.4.9 behaviour. */
 static int g_resize_lock_state;
 static uint32_t g_resize_lock_w, g_resize_lock_h;
 static void resize_lock_init(void)
@@ -418,12 +418,12 @@ static void resize_lock_init(void)
     const char *lock = getenv("HP_RESIZE_LOCK");
     const char *rs = getenv("W64_RENDER_SIZE");
     int wtmp = 0, htmp = 0;
-    if ((!fix || atoi(fix) != 0) && (!lock || atoi(lock) != 0) &&
+    if ((!fix || atoi(fix) != 0) && (lock && atoi(lock) != 0) &&
         rs && sscanf(rs, "%dx%d", &wtmp, &htmp) == 2 && wtmp > 0 && htmp > 0 &&
         !(wtmp == 1920 && htmp == 1080)) {
         g_resize_lock_w = (uint32_t)wtmp; g_resize_lock_h = (uint32_t)htmp;
         g_resize_lock_state = 1;
-        w64_log("[resdiag] resize lock on: pinning swapchain to %ux%u (HP_RESIZE_LOCK=0 disables)",
+        w64_log("[resdiag] resize lock on (opt-in): pinning swapchain to %ux%u",
                 g_resize_lock_w, g_resize_lock_h);
     }
 }
