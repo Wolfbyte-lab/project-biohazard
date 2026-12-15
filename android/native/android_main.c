@@ -531,6 +531,120 @@ static void mkdirs(const char *path)
     mkdir(buf, 0777);
 }
 
+/* ---- the game's own display-mode code table ------------------------------------------------ */
+/* RE Engine does not store the display mode as a position in a list: FullScreenDisplayMode holds a
+ * code (users quote 63, 155, 231, 320 for ordinary resolutions) and the file carries the table that
+ * maps those codes to modes. We have only ever written our own index, which the game reads as a
+ * code - with index 6 it lands on a mode far smaller than 960x540, and the 3D is then rendered tiny
+ * and stretched over the screen. So when the file the game wrote is still there, take the code for
+ * the launcher resolution out of it. With no table to read, write no FullScreenDisplayMode at all
+ * and let the game use its own default, which keeps the geometry correct. */
+static char *cfg_slurp(const char *path, long *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n <= 0 || n > (1 << 20)) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *b = (char *)malloc((size_t)n + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t got = fread(b, 1, (size_t)n, f);
+    fclose(f);
+    b[got] = 0;
+    if (out_len) *out_len = (long)got;
+    return b;
+}
+
+static int cfg_int_before(const char *line, const char *at)
+{
+    const char *q = at;
+    while (q > line && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '=')) q--;
+    const char *end = q;
+    while (q > line && q[-1] >= '0' && q[-1] <= '9') q--;
+    if (q == end || end - q > 7) return -1;
+    int v = 0;
+    for (const char *r = q; r < end; r++) v = v * 10 + (*r - '0');
+    return v;
+}
+
+static int cfg_int_after(const char *at)
+{
+    const char *q = at;
+    while (*q && !(*q >= '0' && *q <= '9')) q++;
+    if (!*q) return -1;
+    const char *s = q;
+    int v = 0;
+    while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+    if (q - s > 7) return -1;
+    return v;
+}
+
+/* "DisplayModeN_Width=W" / "DisplayModeN_Height=H": the index itself is the code. */
+static int cfg_find_mode_index(const char *buf, int sw, int sh, int *entries)
+{
+    int mw[64], mh[64], found = -1, n = 0;
+    for (int i = 0; i < 64; i++) { mw[i] = 0; mh[i] = 0; }
+    const char *line = buf;
+    while (*line) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        char tmp[400];
+        if (len >= sizeof tmp) len = sizeof tmp - 1;
+        memcpy(tmp, line, len); tmp[len] = 0;
+        int idx = -1, val = -1;
+        if (sscanf(tmp, "DisplayMode%d_Width=%d", &idx, &val) == 2 && idx >= 0 && idx < 64) mw[idx] = val;
+        else if (sscanf(tmp, "DisplayMode%d_Height=%d", &idx, &val) == 2 && idx >= 0 && idx < 64) mh[idx] = val;
+        if (!eol) break;
+        line = eol + 1;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (mw[i] && mh[i]) {
+            n++;
+            if (mw[i] == sw && mh[i] == sh && found < 0) found = i;
+        }
+    }
+    if (entries) *entries = n;
+    return found;
+}
+
+/* "code=WxH", "WxH=code", "code WxH", "WxH code" - a resolution with the code beside it. */
+static int cfg_find_mode_code(const char *buf, int sw, int sh, int *entries)
+{
+    int found = -1, n = 0;
+    const char *line = buf;
+    while (*line) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        char tmp[400];
+        if (len >= sizeof tmp) len = sizeof tmp - 1;
+        memcpy(tmp, line, len); tmp[len] = 0;
+        for (const char *q = tmp; *q; q++) {
+            int w = 0, h = 0, used = 0;
+            if (sscanf(q, "%dx%d%n", &w, &h, &used) == 2 && used > 0
+             && w >= 320 && w <= 8192 && h >= 180 && h <= 8192) {
+                int code = -1;
+                const char *eq = strchr(tmp, '=');
+                if (eq && eq < q) code = cfg_int_before(tmp, eq);
+                else if (eq && eq > q + used) code = cfg_int_after(eq + 1);
+                else {
+                    code = cfg_int_before(tmp, q);
+                    if (code < 0) code = cfg_int_after(q + used);
+                }
+                if (code >= 0) {
+                    n++;
+                    if (w == sw && h == sh && found < 0) found = code;
+                }
+                break;
+            }
+        }
+        if (!eol) break;
+        line = eol + 1;
+    }
+    if (entries) *entries = n;
+    return found;
+}
+
 /* Seed re7_config.ini into <userdir>/game_overlay/ on first run or whenever the user
  * switches Resolution, Graphics Preset, Interlaced, or FPS cap in the launcher (original PC folder stays RO).
  * Uses exact RE Engine (2017) DX11 INI keys verified from re7_config.ini. */
@@ -557,26 +671,76 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     const char *wm_env = getenv("W64_WINDOW_MODE");
     int fs_on = !(wm_env && strcmp(wm_env, "windowed") == 0);
     if (fs_on) setenv("W64_KEEP_WINDOWMODE", "1", 1);
-    char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s\n",
+    int res_idx = 0, dm_n = 0;
+    for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
+        if (mw == sw && mh == sh) res_idx = i;
+        dm_n = i + 1;
+    }
+    /* What the game itself left in the file: its display-mode table, when it wrote one. */
+    int dm_code = -1, dm_entries = 0, dm_from_game = 0;
+    {
+        long olen = 0;
+        char *old = cfg_slurp(p, &olen);
+        if (old) {
+            int e1 = 0, e2 = 0;
+            dm_code = cfg_find_mode_index(old, sw, sh, &e1);
+            if (dm_code >= 0) { dm_entries = e1; dm_from_game = 1; }
+            else {
+                dm_code = cfg_find_mode_code(old, sw, sh, &e2);
+                if (dm_code >= 0) { dm_entries = e2; dm_from_game = 1; }
+            }
+            w64_log("[android] re7_config.ini read %ld bytes: code for %dx%d = %d (%d table entries)",
+                    olen, sw, sh, dm_code, dm_entries);
+            /* The tail as well: an encoding we cannot parse is then visible instead of lost. */
+            {
+                const char *t0 = old + (olen > 1200 ? olen - 1200 : 0);
+                const char *l = t0;
+                int shown = 0;
+                while (*l && shown < 22) {
+                    const char *e = strchr(l, '\n');
+                    size_t n = e ? (size_t)(e - l) : strlen(l);
+                    if (n > 140) n = 140;
+                    if (n) {
+                        char tb[150];
+                        memcpy(tb, l, n); tb[n] = 0;
+                        w64_log("[cfg] %s", tb);
+                        shown++;
+                    }
+                    if (!e) break;
+                    l = e + 1;
+                }
+            }
+            free(old);
+        } else {
+            w64_log("[android] re7_config.ini absent: no display-mode code to read");
+        }
+    }
+    /* Our own index is not one of the game's codes. With no code to write, leave the key out and
+     * let the game use its own default; that keeps its geometry correct, and the target clamp and
+     * the viewport fit are switched off with it so nothing is scaled behind its back. */
+    char dm_line[64];
+    if (dm_code >= 0) {
+        snprintf(dm_line, sizeof dm_line, "FullScreenDisplayMode=%d\r\n", dm_code);
+    } else {
+        dm_line[0] = 0;
+        setenv("HP_NO_TARGET_CLAMP", "1", 1);
+    }
+    char want_sig[160], have_sig[160] = "";
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:%s:c%d\n",
              preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod,
-             fs_on ? "fs" : "bl");
+             fs_on ? "fs" : "bl", dm_code);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
         have_sig[n] = 0;
         fclose(mf);
     }
-    int res_idx = 0, dm_n = 0;
-    for (int i = 0, mw = 0, mh = 0; w64_user32_mode(i, &mw, &mh); i++) {
-        if (mw == sw && mh == sh) res_idx = i;
-        dm_n = i + 1;
-    }
     if (access(p, F_OK) == 0 && strcmp(have_sig, want_sig) == 0) {
         /* Say so either way: whether the config was rewritten is the first thing the log has to
          * answer, and silence made that unreadable. */
-        w64_log("[android] re7_config.ini kept as written (%dx%d, display mode %d of %d)",
-                sw, sh, res_idx, dm_n);
+        w64_log("[android] re7_config.ini kept as written (%dx%d, display mode %s, clamp %s)",
+                sw, sh, dm_from_game ? "the game's own code" : "left to the game",
+                dm_code >= 0 ? "on" : "off");
         return;
     }
 
@@ -611,7 +775,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "RenderingMethod=%s\r\n"
         "ImageQualityRate=1\r\n"
         "Fov=40\r\n"
-        "FullScreenDisplayMode=%d\r\n"
+        "%s"
         "FullScreenMode=%s\r\n"
         "WindowMode=%s\r\n"
         "VSync=false\r\n"
@@ -639,7 +803,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "[Display]\r\n"
         "HDRMode=0\r\n",
         rmethod ? "Interlaced" : "Normal",
-        res_idx, fs_on ? "true" : "false", fs_on ? "FullScreen" : "Borderless", aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
+        dm_line, fs_on ? "true" : "false", fs_on ? "FullScreen" : "Borderless", aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
     /* The mode table the game resolves FullScreenDisplayMode against. RE Engine stores the display
      * mode as an index into this table and looks it up here, so a bare index with no table (what
      * this file used to carry) left the game on its own 1920x1080 default however small the
@@ -656,10 +820,10 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 %s %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d, display mode %d of %d)",
+    w64_log("[android] wrote re7_config.ini (DX11 %s %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d, display mode %d of %d, from %s)",
             fs_on ? "FullScreen" : "Borderless",
             sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram,
-            res_idx, dm_n);
+            dm_code, dm_n, dm_code >= 0 ? "game-code" : "none");
 }
 
 static int cmp_str_asc(const void *a, const void *b)
