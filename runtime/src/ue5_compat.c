@@ -1655,9 +1655,11 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
             free(val8); val8 = strdup("false");
         } else if (strcasecmp(key8, "HDRMode") == 0 && strcmp(val8, "0") != 0) {
             free(val8); val8 = strdup("0");
-        } else if (strcasecmp(key8, "FullScreenMode") == 0 && strcasecmp(val8, "true") == 0) {
+        } else if (strcasecmp(key8, "FullScreenMode") == 0 && strcasecmp(val8, "true") == 0
+                   && !getenv("W64_KEEP_WINDOWMODE")) {
             free(val8); val8 = strdup("false");
-        } else if (strcasecmp(key8, "WindowMode") == 0 && strcasecmp(val8, "FullScreen") == 0) {
+        } else if (strcasecmp(key8, "WindowMode") == 0 && strcasecmp(val8, "FullScreen") == 0
+                   && !getenv("W64_KEEP_WINDOWMODE")) {
             free(val8); val8 = strdup("Borderless");
         }
     }
