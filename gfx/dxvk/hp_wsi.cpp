@@ -111,6 +111,12 @@ void hp_wsi_set_hz(uint32_t hz) {
  * presenter. */
 extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
+    /* Fullscreen mode (seed_re7_config sets this): the guest keeps the size it asks for. Clamping
+     * it to the launcher resolution cropped the picture, because the guest lays its frame out for
+     * the mode it chose and the smaller target then clips it. Nothing is clipped this way and the
+     * present blit scales the whole frame to the panel. W64_WINDOW_MODE=windowed brings the clamp
+     * back. */
+    { const char* keep = getenv("W64_KEEP_WINDOWMODE"); if (keep && *keep && atoi(keep)) { return; } }
     std::lock_guard<std::mutex> l(g_mu);
     if (!g_screen_fixed || !w || !h || !*w || !*h) return;
     if (*w > g_screen_w || *h > g_screen_h) {
