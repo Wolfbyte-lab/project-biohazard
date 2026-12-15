@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <condition_variable>
@@ -236,6 +237,16 @@ void getWindowSize(HWND window, uint32_t* w, uint32_t* h) {
 void resizeWindow(HWND window, DxvkWindowState*, uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> l(g_mu);
 #ifdef __ANDROID__
+    /* The launcher's Resolution is the contract for this session. A display-mode
+     * switch asks for the mode size, and following it costs those pixels twice:
+     * once in the guest's output and again in the compositor's scale up to the
+     * panel. Never grow the surface past the size the app chose. */
+    if (g_screen_fixed && (w > g_screen_w || h > g_screen_h)) {
+        uint32_t cw = w > g_screen_w ? g_screen_w : w;
+        uint32_t ch = h > g_screen_h ? g_screen_h : h;
+        std::fprintf(std::stderr, "[wsi] surface resize %ux%u capped to %ux%u (hp)\n", w, h, cw, ch);
+        w = cw; h = ch;
+    }
     if (g_window && window && ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0) == 0) { g_buf_w = w; g_buf_h = h; }
 #else
     (void)window; (void)w; (void)h;
