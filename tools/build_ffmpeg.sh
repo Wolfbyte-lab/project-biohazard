@@ -22,9 +22,11 @@ if [ -f "$OUT/lib/libavcodec.a" ] && [ -f "$OUT/include/libavcodec/avcodec.h" ];
   exit 0
 fi
 
-SDK=${ANDROID_SDK:-/sdk}
+SDK=${ANDROID_SDK:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}
 NDK=${ANDROID_NDK:-$SDK/ndk/27.3.13750724}
-[ -d "$NDK" ] || NDK=$(ls -d "$SDK"/ndk/27.* 2>/dev/null | head -n1)
+# the runner may ship a different NDK revision, or set ANDROID_NDK to a path that does not exist
+[ -d "$NDK" ] || NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n1)
+[ -d "$NDK" ] || NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* /sdk/ndk/* 2>/dev/null | sort -V | tail -n1)
 [ -d "$NDK" ] || { echo "build_ffmpeg: no Android NDK (ANDROID_NDK=$ANDROID_NDK)" >&2; exit 1; }
 TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64
 CC=$TC/bin/aarch64-linux-android29-clang
