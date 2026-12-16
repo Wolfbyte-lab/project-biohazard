@@ -1031,6 +1031,22 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         /* Pipelines persist across launches: a scene transition that compiles a dozen new
          * pipelines should pay for them once, not on every run. */
         setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 1);
+        {
+            /* Proof for the log: run 2 must show a cache that run 1 wrote. */
+            DIR *sd = opendir(w64_userdir);
+            int sn = 0; long long sb = 0;
+            if (sd) {
+                struct dirent *se;
+                while ((se = readdir(sd))) {
+                    if (!strstr(se->d_name, ".dxvk-cache")) continue;
+                    char sp[1200]; struct stat st;
+                    snprintf(sp, sizeof sp, "%s/%s", w64_userdir, se->d_name);
+                    if (stat(sp, &st) == 0) { sn++; sb += (long long)st.st_size; }
+                }
+                closedir(sd);
+            }
+            w64_log("[dxvk-cache] startup: %d file(s), %lld bytes in %s", sn, sb, w64_userdir);
+        }
         FILE *cf = fopen(confp, "w");
         if (cf) {
             fprintf(cf,
