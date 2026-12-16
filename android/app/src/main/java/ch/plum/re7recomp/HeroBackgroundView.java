@@ -8,6 +8,7 @@ import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -20,25 +21,27 @@ import android.view.View;
 import java.io.InputStream;
 
 /**
- * Animated Model 2 hero backdrop: photorealistic Baker-house photo
- * (assets/hero_house.webp.b64 — the 2400x1080 WebP stored as
- * base64 text so it survives text-only push tooling, decoded at
- * runtime via Base64InputStream; the Figma
- * "01 — Launcher · Model 2 Hero Banner" frame size — regenerated
- * in high resolution from the owner's Model 2 mockup after the
- * first 691x245 crop proved too soft stretched over a landscape
- * phone; no mockup UI/text is baked into the asset).
+ * Animated hero backdrop: the owner's own Baker-house photo
+ * (820x500 original, house + silhouette at sunset), used EXACTLY
+ * as supplied — only upscaled offline to 3840x2341 (staged
+ * Lanczos + unsharp/detail enhancement; upscale cannot invent
+ * real detail, but the large sharpened asset avoids scaling
+ * blur full-screen) and stored as assets/hero_house.webp.b64
+ * (WebP as base64 text so it survives text-only push tooling,
+ * decoded at runtime via Base64InputStream). No UI/text baked in.
  *
  * Motion is meant to be SEEN (owner rejected the first pass as
  * imperceptible) while staying smooth, not nauseating:
- *  - Ken Burns: +11% zoom over 18 s and back, with a ±2.2%-of-width
- *    lateral drift and a slight vertical settle, smoothstep-eased.
+ *  - Ken Burns ping-pong: zoom 1.00 -> 1.12 over 16 s and back
+ *    to 1.00, continuous with no jump, ±2.2%-of-width lateral
+ *    drift and a slight vertical settle, smoothstep-eased.
+ *  - Leaves: 34 tree leaves falling/floating with sway, spin
+ *    and flip (edge-on dimming), muted autumn palette.
  *  - Fog: 7 layered ground-fog banks drifting visibly across the
  *    yard (a full crossing in ~25-45 s), breathing alpha.
  *  - Particles: 70 warm motes rising and swaying with halos.
- *  - Window flicker: the two lit windows breathe and occasionally
- *    dip like a failing bulb (radial warm glow pinned to the photo
- *    so it tracks the Ken Burns transform).
+ *  - Sun glow: soft warm breathing glow pinned to the sunset
+ *    behind the roof (tracks the Ken Burns transform).
  *
  * Cheap for a Mali-G57 launcher screen: ~30 fps cap, preallocated
  * paints/rects/tables, no allocation in onDraw, bitmap decoded
@@ -49,22 +52,34 @@ import java.io.InputStream;
  */
 public final class HeroBackgroundView extends View {
     private static final int PARTICLES = 70;
+    private static final int LEAVES = 34;
     private static final int FOG_BANDS = 7;
     private static final long FRAME_MS = 33L; // ~30 fps is plenty
-    // Ken Burns: 18 s in, 18 s back out, +11% zoom at the peak.
-    private static final float ZOOM_PERIOD_S = 18f;
-    private static final float ZOOM_MAX = 0.11f;
+    // Ken Burns ping-pong: 16 s in (1.00 -> 1.12), 16 s back out.
+    private static final float ZOOM_PERIOD_S = 16f;
+    private static final float ZOOM_MAX = 0.12f;
     // Focal point of the photo (house/silhouette sit just right of
     // centre); cover-crop overflow is taken mostly from the dark
-    // edge trees instead of the porch.
-    private static final float FOCAL_X = 0.52f;
+    // edge trees instead of the porch. FOCAL_Y 0.46 (not centre):
+    // on the 2400x1080 target the cover crop shows photo y
+    // ~0.10-0.84 at rest, so the sunset/roofline (y ~0.10) is in
+    // frame instead of cropped above it, while the silhouette
+    // (head y ~0.58) still sits well above the bottom dock even
+    // at the 1.12x zoom peak; only her feet fall behind the
+    // dock/ground shade, as before.
+    private static final float FOCAL_X = 0.50f;
     private static final float FOCAL_Y = 0.46f;
     private static final int FALLBACK = Color.rgb(13, 16, 13);
-    // Lit windows in normalized photo coordinates (measured on the
-    // 2400x1080 asset): upper window, then the brighter lower one.
-    private static final float[] WINDOW_X = {0.331f, 0.326f};
-    private static final float[] WINDOW_Y = {0.435f, 0.600f};
-    private static final float[] WINDOW_R = {0.045f, 0.058f};
+    // Sunset glow centre in normalized photo coordinates (sun
+    // breaking behind the roof, upper right of the owner's photo).
+    private static final float SUN_X = 0.63f;
+    private static final float SUN_Y = 0.10f;
+    private static final float SUN_R = 0.20f;
+    // Muted autumn leaf palette (olive, amber, brown, dry green).
+    private static final int[] LEAF_COLORS = {
+            Color.rgb(122, 116, 62), Color.rgb(166, 124, 58),
+            Color.rgb(110, 82, 44), Color.rgb(92, 102, 52),
+            Color.rgb(148, 98, 48)};
     private static final String ASSET = "hero_house.webp.b64";
 
     private final Paint bitmapPaint =
@@ -86,6 +101,16 @@ public final class HeroBackgroundView extends View {
     private final float[] partPhase = new float[PARTICLES];
     private final float[] partSpeed = new float[PARTICLES];
     private final float[] partSize = new float[PARTICLES];
+
+    private final float[] leafX = new float[LEAVES];
+    private final float[] leafY = new float[LEAVES];
+    private final float[] leafPhase = new float[LEAVES];
+    private final float[] leafFall = new float[LEAVES];
+    private final float[] leafSize = new float[LEAVES];
+    private final float[] leafSpin = new float[LEAVES];
+    private final int[] leafColor = new int[LEAVES];
+    // Unit leaf outline (tip up, stem down), scaled per leaf.
+    private final Path leafPath = new Path();
 
     private Bitmap bitmap;
     private Shader groundShader;
@@ -112,6 +137,22 @@ public final class HeroBackgroundView extends View {
             partSpeed[i] = 11f + (i % 6) * 3.2f;   // visibly rising
             partSize[i] = 0.55f + (i % 4) * 0.3f;  // varied motes
         }
+        // Deterministic leaf table, same fixed-seed approach.
+        for (int i = 0; i < LEAVES; i++) {
+            seed = seed * 1664525L + 1013904223L;
+            leafX[i] = (seed >>> 8) % 1000;
+            seed = seed * 1664525L + 1013904223L;
+            leafY[i] = (seed >>> 8) % 660;
+            leafPhase[i] = i * 2.39f;
+            leafFall[i] = 24f + (i % 7) * 5f;      // slow float down
+            leafSize[i] = 8f + (i % 5) * 2.2f;     // design units
+            leafSpin[i] = (i % 2 == 0 ? 1f : -1f) * (35f + (i % 6) * 11f);
+            leafColor[i] = LEAF_COLORS[i % LEAF_COLORS.length];
+        }
+        leafPath.moveTo(0f, -1f);
+        leafPath.quadTo(0.58f, -0.30f, 0f, 1f);
+        leafPath.quadTo(-0.58f, -0.30f, 0f, -1f);
+        leafPath.close();
         try {
             float scale = Settings.Global.getFloat(
                     context.getContentResolver(),
@@ -166,11 +207,12 @@ public final class HeroBackgroundView extends View {
     }
 
     /**
-     * Decode the 2400x1080 house photo once from its base64 text
+     * Decode the 3840x2341 house photo once from its base64 text
      * asset, sampled down only while the result still covers the
-     * view (on the target 2400x1080 landscape phone sample = 1,
-     * native resolution, no upscale blur; on a small window it
-     * halves instead of holding a full-size bitmap for nothing).
+     * view (on the target 2400x1080 landscape phone sample = 1:
+     * the 1.12x Ken Burns peak still downsamples, never upscales;
+     * on a small window it halves instead of holding a full-size
+     * bitmap for nothing).
      * inScaled off: density never resizes it behind our back. The
      * asset is opened twice — bounds first, then pixels — because
      * a Base64InputStream cannot be rewound reliably; both passes
@@ -191,17 +233,22 @@ public final class HeroBackgroundView extends View {
                     && bounds.outHeight / (sample * 2) >= h) {
                 sample *= 2;
             }
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            opts.inScaled = false;
-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            try (InputStream in = openPhoto()) {
-                bitmap = BitmapFactory.decodeStream(in, null, opts);
+            // 3840x2341 ARGB_8888 is ~36 MiB decoded. On OOM retry
+            // sampled down (1920x1170, still covers most of the
+            // view) before giving up to the flat night fill; the
+            // launcher must never crash over a backdrop.
+            for (int attempt = 0; attempt < 3 && bitmap == null; attempt++) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample << attempt;
+                opts.inScaled = false;
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                try (InputStream in = openPhoto()) {
+                    bitmap = BitmapFactory.decodeStream(in, null, opts);
+                } catch (OutOfMemoryError oom) {
+                    bitmap = null; // retry at half resolution
+                }
             }
-        } catch (Exception | OutOfMemoryError ignored) {
-            // 2400x1080 ARGB_8888 is ~10 MiB decoded; on a low-RAM
-            // phone OOM here must degrade to the flat night fill,
-            // never crash the launcher.
+        } catch (Exception ignored) {
             bitmap = null; // onDraw falls back to a flat night fill
         }
     }
@@ -244,7 +291,7 @@ public final class HeroBackgroundView extends View {
             top = clamp(top, h - destH, 0f);
             dest.set(left, top, left + destW, top + destH);
             canvas.drawBitmap(bitmap, null, dest, bitmapPaint);
-            drawWindowGlow(canvas, t);
+            drawSunGlow(canvas, t);
         } else {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(FALLBACK);
@@ -259,6 +306,9 @@ public final class HeroBackgroundView extends View {
         canvas.drawRect(0, 0, w, h, paint);
         paint.setShader(null);
 
+        // Leaves in the foreground, over the ground shade.
+        drawLeaves(canvas, w, h, t);
+
         if (attached && !paused && !reducedMotion && isShown()
                 && getWindowVisibility() == VISIBLE) {
             postInvalidateDelayed(FRAME_MS);
@@ -266,36 +316,62 @@ public final class HeroBackgroundView extends View {
     }
 
     /**
-     * Warm flicker over the two lit windows. Pinned to the photo
-     * rect (dest), so the glow tracks zoom/drift exactly. Level =
-     * slow breathing + fast shimmer + occasional deep dip, like a
-     * failing bulb; the two windows run out of phase.
+     * Soft breathing glow over the sunset behind the roof.
+     * Pinned to the photo rect (dest), so it tracks zoom/drift.
      */
-    private void drawWindowGlow(Canvas canvas, float t) {
+    private void drawSunGlow(Canvas canvas, float t) {
+        float cx = dest.left + SUN_X * dest.width();
+        float cy = dest.top + SUN_Y * dest.height();
+        float r = SUN_R * dest.width();
+        float breathe = 0.78f + 0.22f * (float) Math.sin(t * 0.9f);
         glowPaint.setShader(glowShader);
-        for (int i = 0; i < WINDOW_X.length; i++) {
-            float cx = dest.left + WINDOW_X[i] * dest.width();
-            float cy = dest.top + WINDOW_Y[i] * dest.height();
-            float r = WINDOW_R[i] * dest.width();
-            float breathe = 0.72f + 0.28f
-                    * (float) Math.sin(t * 1.7f + i * 2.4f);
-            float shimmer = 0.82f + 0.18f
-                    * (float) Math.sin(t * 13f + i * 5f)
-                    * (float) Math.sin(t * 7.3f + i);
-            // Deterministic dip: hash of the 90 ms time slot; a
-            // slot hashing low drops the light hard for that beat.
-            long slot = (long) (t * 11f) + i * 7919L;
-            long hash = (slot * 2654435761L) >>> 24;
-            float dip = hash < 18 ? 0.35f : 1f;
-            int alpha = (int) (150f * breathe * shimmer * dip);
-            glowMatrix.setScale(r, r * 0.82f);
-            glowMatrix.postTranslate(cx, cy);
-            glowShader.setLocalMatrix(glowMatrix);
-            glowPaint.setAlpha(clampInt(alpha, 0, 255));
-            canvas.drawCircle(cx, cy, r, glowPaint);
-        }
+        glowMatrix.setScale(r, r * 0.72f);
+        glowMatrix.postTranslate(cx, cy);
+        glowShader.setLocalMatrix(glowMatrix);
+        glowPaint.setAlpha(clampInt((int) (86f * breathe), 0, 255));
+        canvas.drawCircle(cx, cy, r, glowPaint);
         glowPaint.setShader(null);
         glowPaint.setAlpha(255);
+    }
+
+    /**
+     * Tree leaves floating down: each falls slowly, sways side
+     * to side, spins, and flips (scaleX through zero, dimmer
+     * edge-on) like a real leaf catching air. Design space
+     * 1000x620; wrap keeps a continuous gentle rain of leaves.
+     */
+    private void drawLeaves(Canvas canvas, int w, int h, float t) {
+        float sx = w / 1000f;
+        float sy = h / 620f;
+        paint.setStyle(Paint.Style.FILL);
+        for (int i = 0; i < LEAVES; i++) {
+            float y = wrap(leafY[i] + t * leafFall[i], -40f, 660f);
+            float x = leafX[i]
+                    + 40f * (float) Math.sin(t * 0.85f + leafPhase[i])
+                    + 11f * (float) Math.sin(t * 2.2f + leafPhase[i] * 2f);
+            float flip = (float) Math.cos(t * 1.6f + leafPhase[i] * 1.7f);
+            float size = leafSize[i];
+            int alpha = (int) (95f + 105f * Math.abs(flip));
+            // Fade leaves in/out at the top/bottom wrap edges.
+            if (y < 30f) alpha = (int) (alpha * (y + 40f) / 70f);
+            if (y > 590f) alpha = (int) (alpha * (660f - y) / 70f);
+            paint.setColor(leafColor[i]);
+            paint.setAlpha(clampInt(alpha, 0, 255));
+            canvas.save();
+            canvas.translate(x * sx, y * sy);
+            canvas.rotate(leafPhase[i] * 57f + t * leafSpin[i]
+                    + 24f * (float) Math.sin(t * 1.3f + leafPhase[i]));
+            canvas.scale(flip * size * sx, size * sy);
+            canvas.drawPath(leafPath, paint);
+            // Centre vein, slightly darker than the blade.
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(0.09f);
+            paint.setColor(Color.argb(clampInt(alpha, 0, 255), 40, 34, 18));
+            canvas.drawLine(0f, -0.92f, 0f, 1.12f, paint);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.restore();
+        }
+        paint.setAlpha(255);
     }
 
     private void drawFog(Canvas canvas, int w, int h, float t) {

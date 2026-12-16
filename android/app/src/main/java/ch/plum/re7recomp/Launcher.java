@@ -126,6 +126,8 @@ public class Launcher extends Activity {
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private View advancedPanel;
     private HeroBackgroundView heroBackground;
+    private LauncherAmbientAudio ambientAudio;
+    private boolean launcherResumed;
     private Button[] settingsTabBtns;
     private View[] settingsPages;
     private int[] settingsTabLabelRes;
@@ -3259,6 +3261,10 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (ambientAudio != null) {
+            ambientAudio.release();
+            ambientAudio = null;
+        }
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback); }
             catch (Throwable ignored) { }
@@ -3275,19 +3281,35 @@ public class Launcher extends Activity {
             advancedPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
         }
         if (heroBackground != null) heroBackground.setAnimationPaused(visible);
+        // Ambient wind/leaves only on the hero screen itself.
+        if (visible) {
+            if (ambientAudio != null) ambientAudio.stop();
+        } else if (launcherResumed) {
+            startAmbientAudio();
+        }
+    }
+
+    private void startAmbientAudio() {
+        if (ambientAudio == null) ambientAudio = new LauncherAmbientAudio(this);
+        ambientAudio.start();
     }
 
     @Override protected void onPause() {
+        launcherResumed = false;
         if (heroBackground != null) heroBackground.setAnimationPaused(true);
+        if (ambientAudio != null) ambientAudio.stop();
         super.onPause();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        launcherResumed = true;
+        boolean panelOpen = advancedPanel != null
+                && advancedPanel.getVisibility() == View.VISIBLE;
         if (heroBackground != null) {
-            heroBackground.setAnimationPaused(advancedPanel != null
-                    && advancedPanel.getVisibility() == View.VISIBLE);
+            heroBackground.setAnimationPaused(panelOpen);
         }
+        if (!panelOpen) startAmbientAudio();
         maybeAutoImportEmbeddedCache();
         updateJitCacheButton();
         updateSettingButtons();
@@ -3437,6 +3459,7 @@ public class Launcher extends Activity {
         } else {
             i.putExtra("vk_driver", p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
         }
+        if (ambientAudio != null) ambientAudio.stop();
         startActivity(i);
     }
 
