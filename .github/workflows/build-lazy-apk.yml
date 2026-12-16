@@ -63,27 +63,55 @@ jobs:
             rm -f "$DEST"
             exit 1
           fi
-          if [ "$(head -c2 "$DEST")" != "PK" ]; then
-            # Owner archive may be a TAR named .zip (verified 2026-12-15:
-            # POSIX tar with jit_cache/ + dxvk269_cache/). Convert just
-            # the cache folders to a real ZIP for the embedded asset.
-            echo "Download is not a ZIP; trying TAR conversion of cache folders"
-            mkdir -p /tmp/cache_extract
-            if ! tar -xf "$DEST" -C /tmp/cache_extract jit_cache dxvk269_cache; then
-              echo "::error::Integrated cache download is neither ZIP nor TAR with cache folders."
+          # Owner archive may be a TAR named .zip (verified 2026-12-15),
+          # possibly with the cache folders nested inside a whole
+          # app-data tree. Normalize either form to a real ZIP holding
+          # just jit_cache/ (+ dxvk269_cache/ when present) at the root,
+          # with a real JIT payload validated and any imported
+          # precompile_all.cancel stripped (it would disable the sweep
+          # on every fresh install).
+          rm -rf /tmp/cache_extract
+          mkdir -p /tmp/cache_extract
+          if [ "$(head -c2 "$DEST")" = "PK" ]; then
+            if ! unzip -q -o "$DEST" -d /tmp/cache_extract; then
+              echo "::error::Integrated cache ZIP could not be extracted."
               rm -f "$DEST"
               exit 1
             fi
-            rm -f "$DEST"
-            (cd /tmp/cache_extract && zip -qr "$OLDPWD/$DEST" jit_cache dxvk269_cache)
-            echo "Converted TAR cache to ZIP: $(stat -c%s "$DEST") bytes"
+          else
+            echo "Download is not a ZIP; trying TAR conversion of cache folders"
+            if ! tar --no-same-owner -xf "$DEST" -C /tmp/cache_extract; then
+              echo "::error::Integrated cache download is neither ZIP nor TAR."
+              rm -f "$DEST"
+              exit 1
+            fi
           fi
-          if ! unzip -l "$DEST" | grep -q "jit_cache/"; then
-            echo "::error::Integrated cache ZIP has no jit_cache/ entries."
+          JIT_DIR=$(find /tmp/cache_extract -type d -name jit_cache | awk '{ print gsub(/\//,"/"), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$JIT_DIR" ]; then
+            echo "::error::Integrated cache archive has no jit_cache/ folder."
             rm -f "$DEST"
             exit 1
           fi
-          echo "Integrated cache OK, will be embedded at assets/re7_mali_cache.zip"
+          if ! find "$JIT_DIR" -maxdepth 1 -name 're2jit-*.bin' ! -name '*-aot-*' -size +64k | grep -q .; then
+            echo "::error::Integrated cache jit_cache has no re2jit payload file >64KiB."
+            rm -f "$DEST"
+            exit 1
+          fi
+          rm -f "$JIT_DIR/precompile_all.cancel"
+          CACHE_PARENT=$(dirname "$JIT_DIR")
+          DEST_ABS="$PWD/$DEST"
+          rm -f "$DEST"
+          if [ -d "$CACHE_PARENT/dxvk269_cache" ]; then
+            (cd "$CACHE_PARENT" && zip -qr "$DEST_ABS" jit_cache dxvk269_cache)
+          else
+            (cd "$CACHE_PARENT" && zip -qr "$DEST_ABS" jit_cache)
+          fi
+          if ! unzip -l "$DEST" | grep -q "jit_cache/re2jit-.*\.bin"; then
+            echo "::error::Converted integrated cache ZIP lost its JIT payload."
+            rm -f "$DEST"
+            exit 1
+          fi
+          echo "Integrated cache OK ($(stat -c%s "$DEST") bytes), will be embedded at assets/re7_mali_cache.zip"
 
       - name: Build clean-room Lazy JIT APK
         run: |

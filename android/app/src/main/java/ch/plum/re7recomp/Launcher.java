@@ -24,10 +24,13 @@ import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
@@ -39,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -68,6 +72,13 @@ public class Launcher extends Activity {
     private static final String CACHE_DRIVE_FILE_ID = "1jRY9UjiZwzTXjuXEOo3lFSQ8_vh1zvay";
     private static final long CACHE_DOWNLOAD_EXPECTED_BYTES = 283L * 1024L * 1024L;
     private static final String PREF_CACHE_ZIP_ATTEMPT = "cache_zip_auto_attempt";
+    // Set on any successful cache import (embedded, Download auto,
+    // manual pick, Drive download). The import accepts a JIT payload
+    // >64 KiB while hasUsableJitCache() demands >1 MiB, so without a
+    // recorded success a small-but-valid imported cache read as "no
+    // cache" and the embedded bundle re-extracted over it on every
+    // resume. Clearing the JIT cache forgets it (explicit start over).
+    private static final String PREF_CACHE_IMPORT_OK = "cache_import_ok";
     private static final long MAX_CACHE_ZIP_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_CACHE_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_CACHE_FILE_BYTES = 1536L * 1024L * 1024L;
@@ -115,6 +126,11 @@ public class Launcher extends Activity {
     private Button heroProfileBtn, heroCacheBtn, heroSettingsBtn, heroExportBtn;
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private View advancedPanel;
+    private HeroBackgroundView heroBackground;
+    private Button[] settingsTabBtns;
+    private View[] settingsPages;
+    private int selectedSettingsTab;
+    private OnBackInvokedCallback backCallback;
     static final String PREF_HERO_PROFILE = "hero_profile"; // mali_g99 | balanced | custom
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
@@ -570,15 +586,72 @@ public class Launcher extends Activity {
         return null;
     }
 
+    /** A usable JIT cache payload: a real overlay cache file, not just
+     *  sweep bookkeeping. The old "jit_cache dir is non-empty" test let
+     *  a lone precompile_all.state/.progress/.cancel (or a tiny cache
+     *  from a crashed first boot) block the embedded cache forever,
+     *  which read as "the embedded cache does not work". */
+    private boolean hasUsableJitCache() {
+        File[] files = jitCacheDir(this).listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String n = f.getName();
+            if (n.startsWith("re2jit-") && n.endsWith(".bin")
+                    && !n.contains("-aot-") && f.length() > 1024L * 1024L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Auto-import attempts are remembered with a timestamp so a bad
+     *  bundle is not retried on every launch -- but not forever: a
+     *  failure (no space then, fixed now), a user cancel (sticky: it
+     *  must not restart on the next onResume), or a new app version
+     *  gets a fresh attempt after 30 minutes. A recorded success
+     *  ("signature|ok|timestamp") blocks that exact bundle for good:
+     *  its payload may sit between the 64 KiB import threshold and
+     *  the 1 MiB usable threshold, and re-extracting it every launch
+     *  would never change that. Legacy values without a timestamp
+     *  never block. */
+    private boolean autoAttemptBlocked(String signature) {
+        String prev = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(PREF_CACHE_ZIP_ATTEMPT, "");
+        if (prev == null || !prev.startsWith(signature + "|")) return false;
+        String rest = prev.substring(signature.length() + 1);
+        if (rest.startsWith("ok|")) return true;
+        try {
+            long at = Long.parseLong(rest);
+            return System.currentTimeMillis() - at < 30L * 60L * 1000L;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean hasRecordedCacheImportOk() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getLong(PREF_CACHE_IMPORT_OK, 0L) > 0L;
+    }
+
+    private void recordCacheImportOk(String autoSignature) {
+        SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putLong(PREF_CACHE_IMPORT_OK, System.currentTimeMillis());
+        if (autoSignature != null) {
+            e.putString(PREF_CACHE_ZIP_ATTEMPT,
+                    autoSignature + "|ok|" + System.currentTimeMillis());
+        }
+        e.apply();
+    }
+
     /** Embedded ready-made cache: when the APK carries
-     *  assets/re7_mali_cache.zip (fetched by CI, never committed) and the
-     *  JIT cache is empty, extract it through the same staging/rollback
-     *  import as a picked ZIP, so a fresh install starts with a warm cache
-     *  and no external file. A failed attempt is remembered by asset size
-     *  so a bad bundle is not retried on every launch. */
+     *  assets/re7_mali_cache.zip (fetched by CI, never committed) and
+     *  there is no usable JIT cache payload, extract it through the
+     *  same staging/rollback import as a picked ZIP, so a fresh install
+     *  starts with a warm cache and no external file. */
     private boolean maybeAutoImportEmbeddedCache() {
         if (cacheImporting || importer != null) return false;
-        if (dirSize(jitCacheDir(this)) > 0L) return false;
+        if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         long assetSize = -1L;
         try {
             String[] assets = getAssets().list("");
@@ -595,16 +668,21 @@ public class Launcher extends Activity {
         } catch (Exception e) {
             return false;
         }
-        String signature = "embedded|" + assetSize;
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (signature.equals(p.getString(PREF_CACHE_ZIP_ATTEMPT, ""))) return false;
+        String signature = "embedded|v" + BuildConfig.VERSION_CODE + "|" + assetSize;
+        if (autoAttemptBlocked(signature)) return false;
         final long size = assetSize;
         cacheImportEmbedded = true;
+        // Overwrite is confirmed only for junk JIT: no usable payload
+        // (checked above), so replacing sweep bookkeeping / a stub
+        // cache loses nothing. The DXVK cache is a different story --
+        // it can be warm from real gameplay while the JIT side is a
+        // stub -- so the bundled dxvk269_cache never replaces a
+        // non-empty existing one on this automatic path.
         startCacheImport(new CacheSource() {
             @Override public InputStream open() throws Exception { return getAssets().open(CACHE_ZIP_NAME); }
             @Override public long size() { return size; }
             @Override public String label() { return CACHE_ZIP_NAME; }
-        }, dirSize(new File(userDir(this), "dxvk269_cache")) > 0L, signature);
+        }, true, signature, true);
         if (!cacheImporting) cacheImportEmbedded = false;
         return cacheImporting;
     }
@@ -615,18 +693,17 @@ public class Launcher extends Activity {
      *  Android; the manual document picker below is the reliable fallback. */
     private boolean maybeAutoImportDownloadCache() {
         if (cacheImporting || importer != null) return false;
-        if (dirSize(jitCacheDir(this)) > 0L) return false;
+        if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         if (dirSize(new File(userDir(this), "dxvk269_cache")) > 0L) return false;
         File zip = findDownloadCacheZip();
         if (zip == null) return false;
         String signature = zip.getAbsolutePath() + "|" + zip.length() + "|" + zip.lastModified();
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (signature.equals(p.getString(PREF_CACHE_ZIP_ATTEMPT, ""))) return false;
+        if (autoAttemptBlocked(signature)) return false;
         startCacheImport(new CacheSource() {
             @Override public InputStream open() throws Exception { return new FileInputStream(zip); }
             @Override public long size() { return zip.length(); }
             @Override public String label() { return CACHE_ZIP_NAME; }
-        }, false, signature);
+        }, dirSize(jitCacheDir(this)) > 0L, signature, true);
         return true;
     }
 
@@ -676,7 +753,7 @@ public class Launcher extends Activity {
         };
         long existing = optimizedCacheBytes();
         if (existing <= 0L) {
-            startCacheImport(source, false, null);
+            startCacheImport(source, false, null, false);
             return;
         }
         new AlertDialog.Builder(this)
@@ -686,7 +763,7 @@ public class Launcher extends Activity {
                 .setNegativeButton(android.R.string.cancel, (d, w) ->
                         status.setText(R.string.status_cache_import_cancelled))
                 .setPositiveButton(R.string.btn_import_optimized_cache, (d, w) ->
-                        startCacheImport(source, true, null))
+                        startCacheImport(source, true, null, false))
                 .show();
     }
 
@@ -735,7 +812,7 @@ public class Launcher extends Activity {
                         status.setText(R.string.status_cache_download_verifying);
                     }
                 });
-                verifyCacheZip(tmp);
+                verifyCacheArchive(tmp);
                 if (cacheImportCancel) {
                     throw new IOException(getString(R.string.status_cache_import_cancelled));
                 }
@@ -746,7 +823,7 @@ public class Launcher extends Activity {
                     }
                     @Override public long size() { return zipFile.length(); }
                     @Override public String label() { return CACHE_ZIP_NAME; }
-                }, overwriteConfirmed);
+                }, overwriteConfirmed, false);
             } catch (Exception e) {
                 failure = e;
             } finally {
@@ -766,6 +843,7 @@ public class Launcher extends Activity {
                 updateJitCacheButton();
                 refresh();
                 if (error == null) {
+                    recordCacheImportOk(null);
                     status.setText(getString(R.string.status_cache_import_done,
                             String.format(Locale.ROOT, "%.1f", doneBytes / (1024.0 * 1024.0))));
                 } else if (cancelled) {
@@ -972,23 +1050,36 @@ public class Launcher extends Activity {
         }
     }
 
-    /** Pre-extraction verification of a downloaded ZIP: PK signature, central
-     *  directory readable, every entry passes the same path rules the
-     *  extractor enforces, and a real jit_cache/ payload is present. */
-    private void verifyCacheZip(File zip) throws IOException {
+    /** Pre-extraction verification of a downloaded cache archive: ZIP
+     *  (PK signature, central directory readable) or TAR (the owner
+     *  upload on Drive is a TAR named .zip -- CI converts it for the
+     *  embedded asset, but the in-app download gets the raw file, so
+     *  requiring PK here made the download button always fail).
+     *  Every entry passes the same path rules the extractor enforces,
+     *  and a real JIT cache payload file must be present. */
+    private void verifyCacheArchive(File zip) throws IOException {
+        boolean isTar;
         try (RandomAccessFile raf = new RandomAccessFile(zip, "r")) {
-            if (raf.length() < 4L) {
+            if (raf.length() < 512L) {
                 throw new IOException(getString(R.string.status_cache_download_not_zip));
             }
-            byte[] magic = new byte[4];
-            raf.readFully(magic);
-            if (magic[0] != 'P' || magic[1] != 'K' || magic[2] != 3 || magic[3] != 4) {
+            byte[] head = new byte[512];
+            raf.readFully(head);
+            boolean isZip = head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4;
+            isTar = head[257] == 'u' && head[258] == 's' && head[259] == 't'
+                    && head[260] == 'a' && head[261] == 'r';
+            if (!isZip && !isTar) {
                 throw new IOException(getString(R.string.status_cache_download_not_zip));
             }
+        }
+        if (isTar) {
+            verifyCacheTar(zip);
+            return;
         }
         int entries = 0;      // every ZIP entry scanned, skipped ones included
         int cacheEntries = 0; // entries the extractor would stage, dirs included
         int jitFiles = 0;
+        boolean jitPayload = false;
         long total = 0L;
         Set<String> seenPaths = new HashSet<>();
         try (ZipFile zf = new ZipFile(zip)) {
@@ -1003,7 +1094,7 @@ public class Launcher extends Activity {
                     throw new IOException(getString(R.string.status_cache_import_too_large));
                 }
                 String rel = normalizeCacheEntry(entry.getName());
-                if (rel == null) continue;
+                if (rel == null || "jit_cache/precompile_all.cancel".equals(rel)) continue;
                 if (++cacheEntries > MAX_CACHE_ENTRIES) {
                     throw new IOException(getString(R.string.status_cache_import_too_large));
                 }
@@ -1021,17 +1112,232 @@ public class Launcher extends Activity {
                         throw new IOException(getString(R.string.status_cache_import_too_large));
                     }
                 }
-                if (rel.startsWith("jit_cache/")) jitFiles++;
+                if (rel.startsWith("jit_cache/")) {
+                    jitFiles++;
+                    if (isJitPayloadName(rel) && size > 64L * 1024L) jitPayload = true;
+                }
             }
         } catch (java.util.zip.ZipException e) {
             throw new IOException(getString(R.string.status_cache_download_not_zip));
         }
-        if (entries == 0 || jitFiles == 0) {
+        if (entries == 0 || jitFiles == 0 || !jitPayload) {
             throw new IOException(getString(R.string.status_cache_import_invalid));
         }
     }
 
-    private void startCacheImport(CacheSource source, boolean overwriteConfirmed, String autoSignature) {
+    private static boolean isJitPayloadName(String rel) {
+        String name = rel.substring(rel.lastIndexOf('/') + 1);
+        return name.startsWith("re2jit-") && name.endsWith(".bin")
+                && !name.contains("-aot-");
+    }
+
+    /** TAR twin of the ZIP verification above, same bounds and rules. */
+    private void verifyCacheTar(File tar) throws IOException {
+        int entries = 0;
+        int cacheEntries = 0;
+        int jitFiles = 0;
+        boolean jitPayload = false;
+        long total = 0L;
+        Set<String> seenPaths = new HashSet<>();
+        try (InputStream in = new BufferedInputStream(new FileInputStream(tar))) {
+            TarCursor cursor = new TarCursor(in);
+            byte[] buf = new byte[128 * 1024];
+            while (cursor.next()) {
+                if (++entries > MAX_CACHE_ZIP_ENTRIES) {
+                    throw new IOException(getString(R.string.status_cache_import_too_large));
+                }
+                String rel = normalizeCacheEntry(cursor.name());
+                long size = cursor.size();
+                if (rel != null && !"jit_cache/precompile_all.cancel".equals(rel)) {
+                    if (++cacheEntries > MAX_CACHE_ENTRIES) {
+                        throw new IOException(getString(R.string.status_cache_import_too_large));
+                    }
+                    if (!seenPaths.add(rel)) {
+                        throw new IOException(getString(R.string.status_cache_import_invalid));
+                    }
+                    if (!cursor.directory() && !rel.endsWith("/")) {
+                        if (size > MAX_CACHE_FILE_BYTES) {
+                            throw new IOException(getString(R.string.status_cache_import_too_large));
+                        }
+                        total += Math.max(0L, size);
+                        if (total > MAX_CACHE_EXTRACTED_BYTES) {
+                            throw new IOException(getString(R.string.status_cache_import_too_large));
+                        }
+                        if (rel.startsWith("jit_cache/")) {
+                            jitFiles++;
+                            if (isJitPayloadName(rel) && size > 64L * 1024L) jitPayload = true;
+                        }
+                    }
+                }
+                long drained = 0L;
+                int n;
+                while ((n = cursor.read(buf)) > 0) {
+                    if (cacheImportCancel) {
+                        throw new IOException(getString(R.string.status_cache_import_cancelled));
+                    }
+                    drained += n;
+                }
+                if (drained != Math.max(0L, size)) {
+                    throw new IOException(getString(R.string.status_cache_import_truncated));
+                }
+            }
+            if (!cursor.cleanEnd()) {
+                throw new IOException(getString(R.string.status_cache_import_truncated));
+            }
+        }
+        if (entries == 0 || jitFiles == 0 || !jitPayload) {
+            throw new IOException(getString(R.string.status_cache_import_invalid));
+        }
+    }
+
+    /** One archive entry at a time, ZIP or TAR, for the extractor. */
+    private interface CacheEntryCursor {
+        boolean next() throws IOException;
+        String name();
+        long size();
+        boolean directory();
+        int read(byte[] buf) throws IOException;
+        /** TAR only: true once the zero-block end marker was seen.
+         *  EOF without it means the archive was cut short, even when
+         *  every entry read so far happened to be complete. */
+        default boolean cleanEnd() { return true; }
+    }
+
+    private static final class ZipCursor implements CacheEntryCursor {
+        private final ZipInputStream zis;
+        private ZipEntry entry;
+        ZipCursor(InputStream in) { zis = new ZipInputStream(in); }
+        @Override public boolean next() throws IOException {
+            entry = zis.getNextEntry();
+            return entry != null;
+        }
+        @Override public String name() { return entry.getName(); }
+        @Override public long size() { return entry.getSize(); }
+        @Override public boolean directory() { return entry.isDirectory(); }
+        @Override public int read(byte[] buf) throws IOException { return zis.read(buf); }
+    }
+
+    /** Minimal ustar reader: 512-byte headers, octal/base-256 sizes,
+     *  prefix field, GNU longname ('L') and pax path ('x'). Header
+     *  checksums are verified so garbage fails closed. */
+    private static final class TarCursor implements CacheEntryCursor {
+        private final InputStream in;
+        private long remaining;
+        private long padding;
+        private String name = "";
+        private long size;
+        private boolean directory;
+        private String pendingName;
+        private boolean endMarkerSeen;
+        TarCursor(InputStream in) { this.in = in; }
+        @Override public boolean cleanEnd() { return endMarkerSeen; }
+        @Override public String name() { return name; }
+        @Override public long size() { return size; }
+        @Override public boolean directory() { return directory; }
+        @Override public int read(byte[] buf) throws IOException {
+            if (remaining <= 0) return -1;
+            int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n > 0) remaining -= n;
+            return n;
+        }
+        private void skipFully(long count) throws IOException {
+            byte[] buf = new byte[8192];
+            while (count > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, count));
+                if (n < 0) throw new IOException("truncated tar");
+                count -= n;
+            }
+        }
+        private byte[] readEntryData(long count) throws IOException {
+            if (count < 0 || count > 1024L * 1024L) throw new IOException("bad tar meta entry");
+            byte[] data = new byte[(int) count];
+            int off = 0;
+            while (off < data.length) {
+                int n = in.read(data, off, data.length - off);
+                if (n < 0) throw new IOException("truncated tar");
+                off += n;
+            }
+            skipFully((512 - (count % 512)) % 512);
+            return data;
+        }
+        private static String field(byte[] h, int off, int len) {
+            int end = off;
+            while (end < off + len && h[end] != 0) end++;
+            return new String(h, off, end - off, StandardCharsets.UTF_8).trim();
+        }
+        private static long number(byte[] h, int off, int len) throws IOException {
+            if ((h[off] & 0x80) != 0) { // base-256
+                long v = h[off] & 0x7f;
+                for (int i = off + 1; i < off + len; i++) v = (v << 8) | (h[i] & 0xffL);
+                return v;
+            }
+            String t = field(h, off, len);
+            if (t.isEmpty()) return 0L;
+            try {
+                return Long.parseLong(t, 8);
+            } catch (NumberFormatException e) {
+                throw new IOException("bad tar number");
+            }
+        }
+        @Override public boolean next() throws IOException {
+            skipFully(remaining + padding);
+            remaining = 0;
+            padding = 0;
+            byte[] h = new byte[512];
+            while (true) {
+                int off = 0;
+                while (off < 512) {
+                    int n = in.read(h, off, 512 - off);
+                    if (n < 0) {
+                        if (off == 0) return false;
+                        throw new IOException("truncated tar header");
+                    }
+                    off += n;
+                }
+                boolean zero = true;
+                for (byte b : h) if (b != 0) { zero = false; break; }
+                if (zero) { endMarkerSeen = true; return false; }
+                long stored = number(h, 148, 8);
+                long sum = 0;
+                for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? ' ' : (h[i] & 0xff);
+                if (sum != stored) throw new IOException("bad tar checksum");
+                long entrySize = number(h, 124, 12);
+                if (entrySize < 0) throw new IOException("bad tar size");
+                char type = (char) h[156];
+                if (type == 'L') {
+                    pendingName = new String(readEntryData(entrySize),
+                            StandardCharsets.UTF_8).trim();
+                    continue;
+                }
+                if (type == 'x') {
+                    String pax = new String(readEntryData(entrySize), StandardCharsets.UTF_8);
+                    int idx = pax.indexOf("path=");
+                    if (idx >= 0) {
+                        int end = pax.indexOf('\n', idx);
+                        pendingName = pax.substring(idx + 5, end > idx ? end : pax.length()).trim();
+                    }
+                    continue;
+                }
+                if (type == 'g') {
+                    readEntryData(entrySize);
+                    continue;
+                }
+                String base = field(h, 0, 100);
+                String prefix = field(h, 345, 155);
+                name = pendingName != null ? pendingName
+                        : (prefix.isEmpty() ? base : prefix + "/" + base);
+                pendingName = null;
+                size = entrySize;
+                directory = type == '5' || name.endsWith("/");
+                remaining = entrySize;
+                padding = (512 - (entrySize % 512)) % 512;
+                return true;
+            }
+        }
+    }
+
+    private void startCacheImport(CacheSource source, boolean overwriteConfirmed,
+                                  String autoSignature, boolean preserveHotDxvk) {
         if (cacheImporting || importer != null) return;
         cacheImporting = true;
         cacheImportCancel = false;
@@ -1045,7 +1351,7 @@ public class Launcher extends Activity {
             long extracted = -1L;
             Exception failure = null;
             try {
-                extracted = extractCacheZip(source, overwriteConfirmed);
+                extracted = extractCacheZip(source, overwriteConfirmed, preserveHotDxvk);
             } catch (Exception e) {
                 failure = e;
             }
@@ -1063,6 +1369,7 @@ public class Launcher extends Activity {
                 updateJitCacheButton();
                 refresh();
                 if (error == null) {
+                    recordCacheImportOk(autoSignature);
                     status.setText(getString(embedded
                                     ? R.string.status_cache_embedded_done
                                     : R.string.status_cache_import_done,
@@ -1074,8 +1381,15 @@ public class Launcher extends Activity {
                 } else {
                     pendingAutostart = false;
                     if (autoSignature != null) {
+                        // Failure and user cancel alike: remember the
+                        // attempt so the automatic import does not
+                        // restart on the next onResume. Cancel is
+                        // sticky for the same 30-minute window; a new
+                        // version or clearing the JIT cache retries.
                         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                                .putString(PREF_CACHE_ZIP_ATTEMPT, autoSignature).apply();
+                                .putString(PREF_CACHE_ZIP_ATTEMPT,
+                                        autoSignature + "|" + System.currentTimeMillis())
+                                .apply();
                     }
                     if (cancelled) status.setText(R.string.status_cache_import_cancelled);
                     else status.setText(getString(R.string.status_cache_import_failed,
@@ -1091,7 +1405,8 @@ public class Launcher extends Activity {
      *  (saves, config, logs, ...) is skipped and never extracted. A bad,
      *  oversized or traversing ZIP therefore cannot partially replace a
      *  working cache. Returns extracted bytes. */
-    private long extractCacheZip(CacheSource source, boolean overwriteConfirmed) throws Exception {
+    private long extractCacheZip(CacheSource source, boolean overwriteConfirmed,
+                                 boolean preserveHotDxvk) throws Exception {
         long sourceSize = source.size();
         if (sourceSize > MAX_CACHE_ZIP_BYTES) {
             throw new IOException(getString(R.string.status_cache_import_too_large));
@@ -1119,15 +1434,36 @@ public class Launcher extends Activity {
             int entries = 0;      // every ZIP entry scanned, skipped ones included
             int cacheEntries = 0; // entries actually extracted into staging
             int jitFiles = 0;
+            boolean jitPayload = false;
             long lastProgressMs = 0L;
             byte[] buf = new byte[128 * 1024];
 
             InputStream raw = source.open();
             if (raw == null) throw new IOException(getString(R.string.status_cache_import_invalid));
-            try (CountingInputStream counting = new CountingInputStream(new BufferedInputStream(raw));
-                 ZipInputStream zis = new ZipInputStream(counting)) {
-                ZipEntry entry;
-                while ((entry = zis.getNextEntry()) != null) {
+            // Sniff ZIP vs TAR: the owner cache archive is a TAR named
+            // .zip (embedded asset is CI-converted to a real ZIP, the
+            // Drive download and manual picks may not be).
+            PushbackInputStream pushback =
+                    new PushbackInputStream(new BufferedInputStream(raw), 512);
+            byte[] head = new byte[512];
+            int headLen = 0;
+            while (headLen < head.length) {
+                int n = pushback.read(head, headLen, head.length - headLen);
+                if (n < 0) break;
+                headLen += n;
+            }
+            if (headLen > 0) pushback.unread(head, 0, headLen);
+            boolean isZip = headLen >= 4 && head[0] == 'P' && head[1] == 'K'
+                    && head[2] == 3 && head[3] == 4;
+            boolean isTar = headLen >= 262 && head[257] == 'u' && head[258] == 's'
+                    && head[259] == 't' && head[260] == 'a' && head[261] == 'r';
+            if (!isZip && !isTar) {
+                throw new IOException(getString(R.string.status_cache_import_invalid));
+            }
+            try (CountingInputStream counting = new CountingInputStream(pushback)) {
+                CacheEntryCursor cursor = isZip ? new ZipCursor(counting)
+                        : new TarCursor(counting);
+                while (cursor.next()) {
                     if (++entries > MAX_CACHE_ZIP_ENTRIES
                             || counting.count > MAX_CACHE_ZIP_BYTES) {
                         throw new IOException(getString(R.string.status_cache_import_too_large));
@@ -1135,13 +1471,16 @@ public class Launcher extends Activity {
                     if (cacheImportCancel) {
                         throw new IOException(getString(R.string.status_cache_import_cancelled));
                     }
-                    String rel = normalizeCacheEntry(entry.getName());
-                    if (rel == null) {
-                        // Non-cache entry (saves/config/metadata/...): drain it
-                        // in chunks so progress and cancel stay responsive even
-                        // when most of the ZIP is data we will never extract.
+                    String rel = normalizeCacheEntry(cursor.name());
+                    if (rel == null || "jit_cache/precompile_all.cancel".equals(rel)) {
+                        // Non-cache entry (saves/config/metadata/...), or an
+                        // imported sweep-cancel marker that would disable
+                        // Precompile Everything on this device: drain it
+                        // in chunks so progress and cancel stay responsive
+                        // even when most of the archive is data we will
+                        // never extract.
                         int skipped;
-                        while ((skipped = zis.read(buf)) > 0) {
+                        while ((skipped = cursor.read(buf)) > 0) {
                             if (cacheImportCancel) {
                                 throw new IOException(getString(R.string.status_cache_import_cancelled));
                             }
@@ -1165,13 +1504,13 @@ public class Launcher extends Activity {
                             && !destCanon.startsWith(stagingCanon + File.separator)) {
                         throw new IOException(getString(R.string.status_cache_import_unsafe));
                     }
-                    if (entry.isDirectory() || rel.endsWith("/")) {
+                    if (cursor.directory() || rel.endsWith("/")) {
                         if (!dest.exists() && !dest.mkdirs()) {
                             throw new IOException(getString(R.string.imp_write_failed, dest.getAbsolutePath()));
                         }
                         continue;
                     }
-                    long declared = entry.getSize();
+                    long declared = cursor.size();
                     if (declared > MAX_CACHE_FILE_BYTES || declared > extractLimit - total) {
                         throw new IOException(getString(R.string.status_cache_import_too_large));
                     }
@@ -1182,7 +1521,7 @@ public class Launcher extends Activity {
                     long fileBytes = 0L;
                     try (OutputStream out = new FileOutputStream(dest)) {
                         int n;
-                        while ((n = zis.read(buf)) > 0) {
+                        while ((n = cursor.read(buf)) > 0) {
                             if (cacheImportCancel) {
                                 throw new IOException(getString(R.string.status_cache_import_cancelled));
                             }
@@ -1199,10 +1538,25 @@ public class Launcher extends Activity {
                             }
                         }
                     }
+                    if (declared >= 0L && fileBytes != declared) {
+                        // Stream ended inside the entry (truncated
+                        // TAR/ZIP): never install a partial cache file
+                        // as if the import had succeeded.
+                        throw new IOException(getString(R.string.status_cache_import_truncated));
+                    }
                     if (rel.startsWith("jit_cache/")) {
                         jitFiles++;
                         jitBytes += fileBytes;
+                        if (isJitPayloadName(rel) && fileBytes > 64L * 1024L) {
+                            jitPayload = true;
+                        }
                     }
+                }
+                if (!cursor.cleanEnd()) {
+                    // TAR cut after a complete entry but before its
+                    // end marker: later entries (e.g. the DXVK half)
+                    // may be missing, so this is not a success.
+                    throw new IOException(getString(R.string.status_cache_import_truncated));
                 }
                 // Also bounds a source whose size was unknown up front (the
                 // document picker may not report one): compressed bytes read
@@ -1211,11 +1565,12 @@ public class Launcher extends Activity {
                     throw new IOException(getString(R.string.status_cache_import_too_large));
                 }
             }
-            if (entries == 0 || jitFiles == 0 || jitBytes <= 0L) {
+            if (entries == 0 || jitFiles == 0 || jitBytes <= 0L || !jitPayload) {
                 throw new IOException(getString(R.string.status_cache_import_invalid));
             }
-            installStagedCache(staging, overwriteConfirmed, stamp);
-            return total;
+            long skippedBytes = installStagedCache(staging, overwriteConfirmed,
+                    preserveHotDxvk, stamp);
+            return total - skippedBytes;
         } finally {
             deleteRecursive(staging);
         }
@@ -1292,17 +1647,31 @@ public class Launcher extends Activity {
         return rel.toString();
     }
 
-    private void installStagedCache(File staging, boolean overwriteConfirmed, String stamp)
+    /** Swaps staged folders in; returns staged bytes deliberately not
+     *  installed (a preserved hot DXVK cache), so the reported import
+     *  size stays honest. */
+    private long installStagedCache(File staging, boolean overwriteConfirmed,
+                                    boolean preserveHotDxvk, String stamp)
             throws IOException {
         File user = userDir(this);
         String[] tops = { "jit_cache", "dxvk269_cache" };
         List<File> installed = new ArrayList<>();
         List<File> backups = new ArrayList<>();
+        long skippedBytes = 0L;
         try {
             for (String top : tops) {
                 File staged = new File(staging, top);
                 if (!staged.isDirectory()) continue;
                 File dest = new File(user, top);
+                if (preserveHotDxvk && "dxvk269_cache".equals(top)
+                        && dest.isDirectory() && dirSize(dest) > 0L) {
+                    // Automatic import: the on-device DXVK cache is
+                    // warm from real gameplay and newer than any
+                    // bundled copy. Keep it; only the JIT side (the
+                    // reason this import ran) is replaced.
+                    skippedBytes += dirSize(staged);
+                    continue;
+                }
                 if (dest.exists() && dirSize(dest) > 0L && !overwriteConfirmed) {
                     throw new IOException(getString(R.string.status_cache_import_exists));
                 }
@@ -1325,6 +1694,7 @@ public class Launcher extends Activity {
                 throw new IOException(getString(R.string.status_cache_import_invalid));
             }
             for (File backup : backups) if (backup != null) deleteRecursive(backup);
+            return skippedBytes;
         } catch (IOException | RuntimeException e) {
             // Roll back any folder already swapped if the second one failed.
             for (int i = installed.size() - 1; i >= 0; i--) {
@@ -1729,6 +2099,17 @@ public class Launcher extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        /* Predictive back (Android 13+ gesture; default-on for
+         * targetSdk 35): the system routes gesture back to this
+         * callback instead of onBackPressed, so without it swiping
+         * back with the settings sheet open exited the app instead
+         * of closing the sheet. Register before any early return,
+         * mirroring Re7Activity. */
+        if (Build.VERSION.SDK_INT >= 33 && backCallback == null) {
+            backCallback = this::handleBack;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
         Intent launchIntent = getIntent();
         if (!isTaskRoot() && launchIntent != null
                 && Intent.ACTION_MAIN.equals(launchIntent.getAction())
@@ -2086,7 +2467,15 @@ public class Launcher extends Activity {
                 if (!confirmClear(1, "JIT")) return;
                 deleteRecursive(jitCacheDir(this));
                 updateJitCacheButton();
-                status.setText(R.string.status_jit_cache_cleared);
+                // Clearing is the explicit "start over": forget any
+                // remembered auto-import failure and extract the
+                // embedded cache now instead of on some future launch.
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .remove(PREF_CACHE_ZIP_ATTEMPT)
+                        .remove(PREF_CACHE_IMPORT_OK).apply();
+                if (!maybeAutoImportEmbeddedCache()) {
+                    status.setText(R.string.status_jit_cache_cleared);
+                }
             });
             toolsRow.addView(clearJitBtn, wp);
         }
@@ -2177,6 +2566,11 @@ public class Launcher extends Activity {
                 GradientDrawable.Orientation.TL_BR,
                 new int[] { Color.rgb(38, 48, 34), Color.rgb(18, 22, 17), Color.rgb(8, 9, 8) });
         root.setBackground(heroGradient);
+        // Animated Baker-house backdrop (vector canvas, no bitmap):
+        // sits over the gradient, under the vignette/HUD/dock.
+        heroBackground = new HeroBackgroundView(this);
+        root.addView(heroBackground, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         View vignette = new View(this);
         vignette.setBackground(new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -2259,12 +2653,9 @@ public class Launcher extends Activity {
 
         heroSettingsBtn = new Button(this);
         heroSettingsBtn.setText(R.string.hero_advanced_settings);
-        heroSettingsBtn.setOnClickListener(v -> {
-            if (advancedPanel != null) {
-                advancedPanel.setVisibility(advancedPanel.getVisibility() == View.VISIBLE
-                        ? View.GONE : View.VISIBLE);
-            }
-        });
+        heroSettingsBtn.setOnClickListener(v -> setAdvancedPanelVisible(
+                advancedPanel == null
+                        || advancedPanel.getVisibility() != View.VISIBLE));
         styleHeroButton(heroSettingsBtn, Color.argb(190, 30, 36, 28), Color.argb(120, 190, 170, 120));
         dock.addView(heroSettingsBtn, centerLp);
 
@@ -2284,24 +2675,147 @@ public class Launcher extends Activity {
         dock.addView(cancelBtn, cancelLp);
         hero.addView(dock, dockLp);
 
-        // Advanced Settings overlay: original column, untouched listeners.
+        // ---- Settings sheet (GameHub-style tabs, hero palette) ----
+        // Every existing button object is reparented into a category
+        // page as a full-width list row: same fields, same listeners,
+        // same preference keys and values, same enable/disable logic
+        // (setBusy/updateSettingButtons/updateJitCacheButton). Only
+        // the container layout and row styling are new, so nothing
+        // about stored settings or behavior changes.
         FrameLayout panel = new FrameLayout(this);
-        panel.setBackgroundColor(Color.argb(242, 14, 16, 14));
+        panel.setBackgroundColor(Color.argb(246, 14, 17, 14));
         panel.setVisibility(View.GONE);
-        ScrollView sv = new ScrollView(this);
-        sv.setFillViewport(true);
-        sv.addView(col);
-        panel.addView(sv, new FrameLayout.LayoutParams(
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(18), dp(12), dp(18), dp(14));
+        panel.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Header: original title/credit/version, close on the right.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout headerText = new LinearLayout(this);
+        headerText.setOrientation(LinearLayout.VERTICAL);
+        col.removeView(title);
+        col.removeView(credit);
+        col.removeView(sub);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        sub.setPadding(0, 0, 0, 0);
+        headerText.addView(title);
+        headerText.addView(credit);
+        headerText.addView(sub);
+        header.addView(headerText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button closePanelBtn = new Button(this);
         closePanelBtn.setText(R.string.hero_close);
-        closePanelBtn.setOnClickListener(v -> panel.setVisibility(View.GONE));
+        closePanelBtn.setOnClickListener(v -> setAdvancedPanelVisible(false));
         styleHeroButton(closePanelBtn, Color.argb(220, 40, 34, 30), Color.argb(170, 205, 180, 125));
-        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        closeLp.gravity = Gravity.TOP | Gravity.END;
-        closeLp.setMargins(dp(12), dp(12), dp(12), dp(12));
-        panel.addView(closePanelBtn, closeLp);
+        header.addView(closePanelBtn);
+        sheet.addView(header);
+
+        // Category tab bar (scrolls sideways on narrow windows).
+        int[] tabLabels = {
+                R.string.settings_tab_graphics,
+                R.string.settings_tab_performance,
+                R.string.settings_tab_driver,
+                R.string.settings_tab_data,
+                R.string.settings_tab_tools };
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(0, dp(10), 0, dp(4));
+        settingsTabBtns = new Button[tabLabels.length];
+        for (int i = 0; i < tabLabels.length; i++) {
+            final int idx = i;
+            Button tab = new Button(this);
+            tab.setText(tabLabels[i]);
+            tab.setOnClickListener(v -> selectSettingsTab(idx));
+            settingsTabBtns[i] = tab;
+            LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+            if (i > 0) tabLp.leftMargin = dp(8);
+            tabBar.addView(tab, tabLp);
+        }
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabScroll.addView(tabBar);
+        sheet.addView(tabScroll);
+
+        // One scrollable page per category; scroll position is kept
+        // per tab because each page is its own ScrollView.
+        FrameLayout pageHost = new FrameLayout(this);
+        sheet.addView(pageHost, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        settingsPages = new View[tabLabels.length];
+        LinearLayout[] pages = new LinearLayout[tabLabels.length];
+        for (int i = 0; i < tabLabels.length; i++) {
+            ScrollView pageScroll = new ScrollView(this);
+            pageScroll.setFillViewport(true);
+            LinearLayout page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            page.setPadding(dp(2), dp(6), dp(2), dp(10));
+            pageScroll.addView(page);
+            pageHost.addView(pageScroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            settingsPages[i] = pageScroll;
+            pages[i] = page;
+        }
+
+        // Graphics
+        addSettingRow(pages[0], maliPresetBtn);
+        maliPresetBtn.setBackground(heroBg(
+                Color.argb(225, 96, 34, 26), Color.argb(190, 255, 150, 80), 14));
+        addSettingRow(pages[0], presetBtn);
+        addSettingRow(pages[0], resBtn);
+        addSettingRow(pages[0], aspectBtn);
+        addSettingRow(pages[0], interlacedBtn);
+        addSettingRow(pages[0], fpsBtn);
+        addSettingRow(pages[0], frameQueueBtn);
+        addSettingRow(pages[0], tbdrSafeBtn);
+        addSettingRow(pages[0], dxvkBtn);
+        addSettingRow(pages[0], asyncBtn);
+        addSettingRow(pages[0], vramBtn);
+        // Performance
+        addSettingRow(pages[1], cpuBtn);
+        addSettingRow(pages[1], shaderBtn);
+        addSettingRow(pages[1], thermalBtn);
+        addSettingRow(pages[1], turboBtn);
+        addSettingRow(pages[1], perfLogBtn);
+        addSettingRow(pages[1], gpuProfBtn);
+        addSettingRow(pages[1], jitCompatBtn);
+        addSettingRow(pages[1], jitPrecompileBtn);
+        addSettingRow(pages[1], jitPrecompileAllBtn);
+        addSettingRow(pages[1], resIdxFixBtn);
+        addSettingRow(pages[1], hudBtn);
+        // Driver & controls
+        addSettingRow(pages[2], drvBtn);
+        addSettingRow(pages[2], importDrvBtn);
+        addSettingRow(pages[2], removeDrvBtn);
+        addSettingRow(pages[2], touchBtn);
+        addSettingRow(pages[2], rumbleBtn);
+        // Data & cache
+        addSettingRow(pages[3], importBtn);
+        addSettingRow(pages[3], packBtn);
+        addSettingRow(pages[3], clearJitBtn);
+        addSettingRow(pages[3], clearDxvkBtn);
+        addSettingRow(pages[3], clearMesaBtn);
+        addSettingRow(pages[3], importCacheBtn);
+        addSettingRow(pages[3], downloadCacheBtn);
+        // Tools
+        addSettingRow(pages[4], copyLogBtn);
+        addSettingRow(pages[4], exportLogBtn);
+        addSettingRow(pages[4], summaryBtn);
+        addSettingRow(pages[4], backupSavesBtn);
+        col.removeView(helpView);
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        helpLp.topMargin = dp(12);
+        pages[4].addView(helpView, helpLp);
+
+        selectSettingsTab(0);
         advancedPanel = panel;
         root.addView(panel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2318,8 +2832,97 @@ public class Launcher extends Activity {
         }
     }
 
+    /** GameHub-style settings row: full-width card in the hero
+     *  palette, label left-aligned. Styling only -- the button, its
+     *  listener and its preference are the original ones. */
+    private void addSettingRow(LinearLayout page, Button btn) {
+        if (btn == null) return;
+        ViewGroup parent = (ViewGroup) btn.getParent();
+        if (parent != null) parent.removeView(btn);
+        btn.setTextColor(Color.rgb(240, 234, 222));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btn.setAllCaps(false);
+        btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        btn.setPadding(dp(16), dp(8), dp(16), dp(8));
+        android.graphics.drawable.StateListDrawable bg =
+                new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[] { -android.R.attr.state_enabled },
+                heroBg(Color.argb(120, 22, 26, 22), Color.argb(60, 190, 170, 120), 14));
+        bg.addState(new int[0],
+                heroBg(Color.argb(215, 30, 36, 28), Color.argb(110, 190, 170, 120), 14));
+        btn.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        lp.topMargin = dp(8);
+        page.addView(btn, lp);
+    }
+
+    private void selectSettingsTab(int idx) {
+        if (settingsPages == null || settingsTabBtns == null) return;
+        selectedSettingsTab = idx;
+        for (int i = 0; i < settingsPages.length; i++) {
+            settingsPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            Button tab = settingsTabBtns[i];
+            boolean selected = i == idx;
+            styleHeroButton(tab,
+                    selected ? Color.rgb(178, 44, 32)
+                            : Color.argb(190, 30, 36, 28),
+                    selected ? Color.rgb(255, 150, 80)
+                            : Color.argb(120, 190, 170, 120));
+            tab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tab.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tab.setPadding(dp(18), dp(8), dp(18), dp(8));
+        }
+    }
+
+    /* Shared back path: predictive-back callback (gesture) and
+     * onBackPressed (button / pre-33) both land here. Back closes
+     * the settings sheet first; only with it closed does back
+     * leave the Launcher. */
+    private void handleBack() {
+        if (advancedPanel != null
+                && advancedPanel.getVisibility() == View.VISIBLE) {
+            setAdvancedPanelVisible(false);
+            return;
+        }
+        finish();
+    }
+
+    @Override public void onBackPressed() {
+        handleBack();
+    }
+
+    @Override protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback); }
+            catch (Throwable ignored) { }
+            backCallback = null;
+        }
+        super.onDestroy();
+    }
+
+    /** Shows/hides the settings panel and pauses the animated hero
+     *  backdrop while it is covered (no point burning Mali cycles
+     *  drawing fog nobody can see). */
+    private void setAdvancedPanelVisible(boolean visible) {
+        if (advancedPanel != null) {
+            advancedPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
+        if (heroBackground != null) heroBackground.setAnimationPaused(visible);
+    }
+
+    @Override protected void onPause() {
+        if (heroBackground != null) heroBackground.setAnimationPaused(true);
+        super.onPause();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        if (heroBackground != null) {
+            heroBackground.setAnimationPaused(advancedPanel != null
+                    && advancedPanel.getVisibility() == View.VISIBLE);
+        }
+        maybeAutoImportEmbeddedCache();
         updateJitCacheButton();
         updateSettingButtons();
         if (play != null && importer == null) refresh();

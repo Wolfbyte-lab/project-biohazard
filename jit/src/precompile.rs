@@ -25,9 +25,21 @@
 //!   it, so a poison function cannot crash-loop every restart (at most
 //!   one claimed chunk per worker is skipped; demand fallback remains),
 //!   deduplicates against the loaded cache, runs only on little cores at
-//!   half duty during gameplay, and can be cancelled via
-//!   `precompile_all.cancel` in the cache dir. Progress is logged and
-//!   written to `precompile_all.progress` for the Launcher.
+//!   half duty during gameplay (one thread at quarter duty in background,
+//!   so an opted-in sweep can still finish while the game is parked), and
+//!   can be cancelled via `precompile_all.cancel` in the cache dir.
+//!   Progress is logged and written to `precompile_all.progress` for the
+//!   Launcher.
+//! - Claim-ahead checkpointing means the checkpoint can run ahead of the
+//!   durable cache (claimed-but-uncompiled chunks, unpublished batches,
+//!   appends not yet synced when the process dies). Trusting it blindly
+//!   left permanent holes: the sweep reached 100% while functions were
+//!   still missing. Full mode therefore runs a verification pass after
+//!   the resumed tail -- re-examining the already-checkpointed prefix,
+//!   where `contains_quiet` makes cached entries a cheap skip and only
+//!   the holes actually compile -- and only then records `verified=1`.
+//!   A kill during verification resumes verification itself
+//!   (`verify_next`), with the same claim-ahead poison protection.
 //! - Auto-gate: warm cache (loaded >= half the manifest), no/small
 //!   manifest, staging off (JIT Compat), or env off = zero threads.
 //! - Hard caps: 240 s active, 120 CPU-s, 24_576 published functions
@@ -122,10 +134,11 @@ pub fn note(presents: u64, paused: bool) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Duty {
-    Full,   // before first present: game is in I/O/init
-    Half,   // presents crawling: loading window
-    Parked, // healthy fps sustained: do not compete with gameplay
-    Paused, // background
+    Full,       // before first present: game is in I/O/init
+    Half,       // presents crawling: loading window
+    Parked,     // healthy fps sustained: do not compete with gameplay
+    Paused,     // background (manifest mode)
+    Background, // background (full mode: 1 thread, quarter duty)
 }
 
 fn current_duty() -> Duty {
@@ -163,6 +176,126 @@ fn resumed_after_park() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Full-mode sweep queue + persisted state
+// ---------------------------------------------------------------------------
+
+/// Virtual claim queue for one session. Full mode examines every entry
+/// exactly once: first the not-yet-checkpointed tail `[next, entries)`,
+/// then a verification pass over the checkpointed prefix `[0, next)`
+/// (cheap `skip_cached` for entries really in the cache, compiling only
+/// holes left by claimed-but-unpublished chunks or unsynced appends).
+/// If a previous session already finished the tail but died during
+/// verification, the queue is just the remaining verification range
+/// `[verify_next, entries)`. Manifest mode is a single plain segment.
+#[derive(Clone, Copy)]
+struct SweepQueue {
+    /// (start, end, is_verify) segments in claim order; second may be empty.
+    segments: [(usize, usize, bool); 2],
+    total: usize,
+}
+
+impl SweepQueue {
+    fn plain(entries: usize) -> Self {
+        SweepQueue { segments: [(0, entries, false), (0, 0, false)], total: entries }
+    }
+    fn full(entries: usize, next: usize, verify_next: usize) -> Self {
+        let next = next.min(entries);
+        if next >= entries {
+            let v = verify_next.min(entries);
+            SweepQueue { segments: [(v, entries, true), (0, 0, true)], total: entries - v }
+        } else {
+            SweepQueue {
+                segments: [(next, entries, false), (0, next, true)],
+                total: entries,
+            }
+        }
+    }
+    fn first_len(&self) -> usize {
+        self.segments[0].1 - self.segments[0].0
+    }
+    fn verify_only(&self) -> bool {
+        self.segments[0].2
+    }
+    /// Map a virtual claim position to a `vas` index.
+    fn map(&self, virtual_idx: usize) -> usize {
+        let (s0, e0, _) = self.segments[0];
+        if virtual_idx < e0 - s0 {
+            s0 + virtual_idx
+        } else {
+            self.segments[1].0 + (virtual_idx - (e0 - s0))
+        }
+    }
+    /// Persisted (next, verify_next) for a claimed virtual end position.
+    /// Claim-ahead: this is written BEFORE compiling the claimed chunk.
+    fn checkpoint_state(&self, virtual_end: usize, entries: usize) -> (usize, usize) {
+        let (s0, e0, verify0) = self.segments[0];
+        let first = e0 - s0;
+        if virtual_end <= first {
+            if verify0 {
+                (entries, (s0 + virtual_end).min(entries))
+            } else {
+                ((s0 + virtual_end).min(entries), 0)
+            }
+        } else {
+            // Second segment is verification of the prefix [0, next).
+            (entries, (virtual_end - first).min(entries))
+        }
+    }
+}
+
+/// Persisted full-mode state (`precompile_all-<sha16>.state`).
+/// Counters are cumulative across sessions so progress totals stay
+/// meaningful after a resume; old state files without the newer keys
+/// parse with verify_next=0 / verified=false, which simply schedules
+/// one verification pass -- exactly what a pre-verification cache needs.
+#[derive(Clone, Copy, Default)]
+struct SweepState {
+    entries: usize,
+    next: usize,
+    verify_next: usize,
+    verified: bool,
+    published: u64,
+    skip_cached: u64,
+    decode_err: u64,
+    compile_err: u64,
+}
+
+impl SweepState {
+    fn parse(txt: &str) -> Self {
+        let mut st = SweepState::default();
+        for line in txt.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "entries" => st.entries = v.parse().unwrap_or(0),
+                "next" => st.next = v.parse().unwrap_or(0),
+                "verify_next" => st.verify_next = v.parse().unwrap_or(0),
+                "verified" => st.verified = v == "1",
+                "published" => st.published = v.parse().unwrap_or(0),
+                "skip_cached" => st.skip_cached = v.parse().unwrap_or(0),
+                "decode_err" => st.decode_err = v.parse().unwrap_or(0),
+                "compile_err" => st.compile_err = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        st
+    }
+    fn body(&self) -> String {
+        format!(
+            "entries={}\nnext={}\nverify_next={}\nverified={}\npublished={}\nskip_cached={}\ndecode_err={}\ncompile_err={}\n",
+            self.entries,
+            self.next,
+            self.verify_next,
+            self.verified as u8,
+            self.published,
+            self.skip_cached,
+            self.decode_err,
+            self.compile_err,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared run state / counters
 // ---------------------------------------------------------------------------
 
@@ -192,6 +325,9 @@ struct Run {
     progress_path: Option<PathBuf>,
     checkpoint_lock: Mutex<()>,
     checkpointed: AtomicUsize,
+    queue: SweepQueue,
+    last_checkpoint_sync: Mutex<Option<Instant>>,
+    last_progress_write: Mutex<Option<Instant>>,
 }
 
 impl Run {
@@ -204,27 +340,57 @@ impl Run {
     fn stop_requested(&self) -> bool {
         self.stop_reason.lock().unwrap().is_some()
     }
-    fn checkpoint(&self, claimed_next: usize) -> bool {
+    /// Persist the claim-ahead checkpoint for a virtual queue position.
+    /// The rename is what a later process reads, and process death (the
+    /// panic=abort poison case) preserves the page cache, so fsync on
+    /// every 64-entry claim only bought power-loss durability at FUSE
+    /// prices. Sync at most every 10 s, and when forced (pause/finish).
+    fn checkpoint(&self, claimed_virtual: usize) -> bool {
+        self.checkpoint_inner(claimed_virtual, false, false)
+    }
+    fn checkpoint_forced(&self, claimed_virtual: usize, verified: bool) -> bool {
+        self.checkpoint_inner(claimed_virtual, true, verified)
+    }
+    fn checkpoint_inner(&self, claimed_virtual: usize, force_sync: bool, verified: bool) -> bool {
         let Some(path) = &self.state_path else { return true };
         let _guard = self.checkpoint_lock.lock().unwrap();
-        let claimed_next = claimed_next
+        let claimed_virtual = claimed_virtual
             .max(self.checkpointed.load(Ordering::Relaxed))
-            .min(self.entries);
-        self.checkpointed.store(claimed_next, Ordering::Relaxed);
+            .min(self.queue.total);
+        self.checkpointed.store(claimed_virtual, Ordering::Relaxed);
+        let (next, verify_next) = if verified {
+            (self.entries, self.entries)
+        } else {
+            self.queue.checkpoint_state(claimed_virtual, self.entries)
+        };
+        let body = SweepState {
+            entries: self.entries,
+            next,
+            verify_next,
+            verified,
+            published: self.published.load(Ordering::Relaxed),
+            skip_cached: self.skip_cached.load(Ordering::Relaxed),
+            decode_err: self.decode_err.load(Ordering::Relaxed),
+            compile_err: self.compile_err.load(Ordering::Relaxed),
+        }
+        .body();
+        let sync = force_sync || {
+            let mut last = self.last_checkpoint_sync.lock().unwrap();
+            match *last {
+                Some(t) if t.elapsed() < Duration::from_secs(10) => false,
+                _ => {
+                    *last = Some(Instant::now());
+                    true
+                }
+            }
+        };
         let tmp = path.with_extension("state.tmp");
-        let body = format!(
-            "entries={}\nnext={}\npublished={}\nskip_cached={}\ndecode_err={}\ncompile_err={}\n",
-            self.entries,
-            claimed_next,
-            self.published.load(Ordering::Relaxed),
-            self.skip_cached.load(Ordering::Relaxed),
-            self.decode_err.load(Ordering::Relaxed),
-            self.compile_err.load(Ordering::Relaxed),
-        );
         let ok = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(body.as_bytes())?;
-            f.sync_all()?;
+            if sync {
+                f.sync_all()?;
+            }
             drop(f);
             std::fs::rename(&tmp, path)?;
             Ok(())
@@ -232,40 +398,91 @@ impl Run {
         .is_ok();
         if !ok {
             let _ = std::fs::remove_file(&tmp);
+        } else {
+            // Keep the Launcher-visible progress file at most ~2 s stale
+            // instead of up to 15 s / 4096 publishes behind the state.
+            let stale = {
+                let mut last = self.last_progress_write.lock().unwrap();
+                match *last {
+                    Some(t) if t.elapsed() < Duration::from_secs(2) => false,
+                    _ => {
+                        *last = Some(Instant::now());
+                        true
+                    }
+                }
+            };
+            if stale {
+                self.write_progress_file("progress");
+            }
         }
         ok
+    }
+    /// (display_processed, phase) for progress reporting. During the
+    /// resumed tail this is the familiar cumulative index; during
+    /// verification it stays at entries/100% with phase=verify, because
+    /// the remaining work is re-examining the prefix, not new entries.
+    fn display_progress(&self) -> (usize, &'static str) {
+        let done = self.processed.load(Ordering::Relaxed).min(self.queue.total);
+        if !self.mode_all {
+            return (done.min(self.entries), "manifest");
+        }
+        if self.queue.verify_only() || done > self.queue.first_len() {
+            (self.entries, "verify")
+        } else {
+            ((self.resume_next + done).min(self.entries), "sweep")
+        }
+    }
+    fn write_progress_file(&self, tag: &str) {
+        let Some(path) = &self.progress_path else { return };
+        let (processed, phase) = self.display_progress();
+        let pct = if self.entries > 0 {
+            processed as f64 * 100.0 / self.entries as f64
+        } else { 100.0 };
+        let done = self.processed.load(Ordering::Relaxed).min(self.queue.total);
+        let elapsed = self.start.elapsed().as_secs_f64();
+        // ETA covers only the compile-heavy tail; verification entries
+        // are mostly cheap cache hits and would inflate it several-fold.
+        let remaining_tail = if self.mode_all && !self.queue.verify_only() {
+            self.queue.first_len().saturating_sub(done)
+        } else if self.mode_all {
+            0
+        } else {
+            self.entries.saturating_sub(done)
+        };
+        let eta_s = if done >= 128 && elapsed > 1.0 && remaining_tail > 0 {
+            let rate = done as f64 / elapsed;
+            (remaining_tail as f64 / rate) as u64
+        } else { 0 };
+        let _ = std::fs::write(path, format!(
+            "mode={} processed={} entries={} percent={:.1} published={} skip_cached={} decode_err={} compile_err={} cache_failed={} eta_s={} phase={} tag={}\n",
+            if self.mode_all { "all_pdata" } else { "manifest" },
+            processed, self.entries, pct,
+            self.published.load(Ordering::Relaxed),
+            self.skip_cached.load(Ordering::Relaxed),
+            self.decode_err.load(Ordering::Relaxed),
+            self.compile_err.load(Ordering::Relaxed),
+            self.cache_failed.load(Ordering::Relaxed),
+            eta_s, phase, tag,
+        ));
     }
     fn cancelled(&self) -> bool {
         self.cancel_path.as_ref().map(|p| p.exists()).unwrap_or(false)
     }
     fn progress(&self, eng: &JitEngine, tag: &str) {
-        let processed = self.processed.load(Ordering::Relaxed).min(self.entries);
+        let (processed, sweep_phase) = self.display_progress();
         let pct = if self.entries > 0 {
             processed as f64 * 100.0 / self.entries as f64
         } else { 100.0 };
-        let done_this_run = processed.saturating_sub(self.resume_next);
-        let elapsed = self.start.elapsed().as_secs_f64();
-        let eta_s = if done_this_run >= 128 && elapsed > 1.0 {
-            let rate = done_this_run as f64 / elapsed;
-            ((self.entries - processed) as f64 / rate) as u64
-        } else { 0 };
-        if let Some(path) = &self.progress_path {
-            let _ = std::fs::write(path, format!(
-                "mode={} processed={} entries={} percent={:.1} published={} skip_cached={} decode_err={} compile_err={} cache_failed={} eta_s={} tag={}\n",
-                if self.mode_all { "all_pdata" } else { "manifest" },
-                processed, self.entries, pct,
-                self.published.load(Ordering::Relaxed),
-                self.skip_cached.load(Ordering::Relaxed),
-                self.decode_err.load(Ordering::Relaxed),
-                self.compile_err.load(Ordering::Relaxed),
-                self.cache_failed.load(Ordering::Relaxed),
-                eta_s, tag,
-            ));
+        self.write_progress_file(tag);
+        {
+            let mut last = self.last_progress_write.lock().unwrap();
+            *last = Some(Instant::now());
         }
         eprintln!(
-            "[jit-pre] {tag} mode={} processed={}/{} ({:.1}%) eta_s={} t={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={} presents={} phase={}",
+            "[jit-pre] {tag} mode={} processed={}/{} ({:.1}%) sweep_phase={} queue_done={}/{} t={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={} presents={} phase={}",
             if self.mode_all { "all_pdata" } else { "manifest" },
-            processed, self.entries, pct, eta_s,
+            processed, self.entries, pct, sweep_phase,
+            self.processed.load(Ordering::Relaxed).min(self.queue.total), self.queue.total,
             self.start.elapsed().as_secs(),
             self.published.load(Ordering::Relaxed),
             self.dup_dropped.load(Ordering::Relaxed),
@@ -284,7 +501,7 @@ impl Run {
                 Duty::Full => "pre_present",
                 Duty::Half => "loading",
                 Duty::Parked => "parked",
-                Duty::Paused => "background",
+                Duty::Paused | Duty::Background => "background",
             },
         );
     }
@@ -359,15 +576,17 @@ fn worker(
     let placement = pin_little_and_nice();
     if thread_idx == 0 {
         eprintln!(
-            "[jit-pre] start mode={} source={} entries={} resume_next={} threads={} cap={} {} duty={}",
+            "[jit-pre] start mode={} source={} entries={} resume_next={} queue_total={} verify_only={} threads={} cap={} {} duty={}",
             if run.mode_all { "all_pdata" } else { "manifest" },
             run.manifest_name,
             run.entries,
             run.resume_next,
+            run.queue.total,
+            run.queue.verify_only(),
             run.workers_left.load(Ordering::Relaxed),
             run.cap_funcs,
             placement,
-            if run.mode_all { "little_half_during_gameplay" } else { "phase" },
+            if run.mode_all { "little_half_gameplay_quarter_background" } else { "phase" },
         );
     }
     let mut batch: Vec<StagedFn> = Vec::new();
@@ -375,6 +594,8 @@ fn worker(
     let mut active = Duration::ZERO;
     let mut last_progress = Instant::now();
     let mut last_progress_published = 0u64;
+    let mut last_progress_done = 0usize;
+    let mut was_background = false;
     let mut chunk_idx = 0usize;
     let mut chunk_end = 0usize;
     let mut exhausted = false;
@@ -434,13 +655,20 @@ fn worker(
             run.request_stop("cpu_cap");
             break;
         }
-        if run.published.load(Ordering::Relaxed) >= run.cap_funcs {
+        // The function cap is a manifest-mode bound only. In full mode
+        // `published` is cumulative across sessions and must never stop
+        // the verification pass from compiling holes.
+        if !run.mode_all && run.published.load(Ordering::Relaxed) >= run.cap_funcs {
             run.request_stop("func_cap");
             break;
         }
         let duty = if run.mode_all {
             if phase().paused.load(Ordering::Relaxed) {
-                Duty::Paused
+                // Opted-in sweep keeps cooking in background on one
+                // little thread at quarter duty instead of parking
+                // forever; if Android kills the process anyway, the
+                // checkpoint + verification pass make it resumable.
+                Duty::Background
             } else if phase().presents.load(Ordering::Relaxed) == 0 {
                 Duty::Full
             } else {
@@ -456,6 +684,30 @@ fn worker(
                 }
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
+            }
+            Duty::Background if thread_idx > 0 => {
+                if !flush(&mut batch, &mut batch_bytes) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            Duty::Background if !was_background => {
+                // Entering background: publish what we have, force the
+                // checkpoint + progress to disk, then keep going slowly.
+                // A background kill after this point loses nothing that
+                // verification cannot re-examine.
+                was_background = true;
+                if !flush(&mut batch, &mut batch_bytes) {
+                    break;
+                }
+                if run.mode_all {
+                    let _ = run.checkpoint_forced(
+                        run.next.load(Ordering::Relaxed).min(run.queue.total), false);
+                }
+                if thread_idx == 0 {
+                    run.progress(eng, "background");
+                }
             }
             Duty::Half if !run.mode_all && thread_idx > 0 && resumed_after_park() => {
                 // Resumption after a park is single-threaded by design.
@@ -476,18 +728,20 @@ fn worker(
                     break 'outer;
                 }
             }
-            if run.published.load(Ordering::Relaxed) + batch.len() as u64 >= run.cap_funcs {
+            if !run.mode_all
+                && run.published.load(Ordering::Relaxed) + batch.len() as u64 >= run.cap_funcs
+            {
                 break;
             }
             if chunk_idx >= chunk_end {
                 const CLAIM: usize = 64;
                 let start = run.next.fetch_add(CLAIM, Ordering::Relaxed);
-                if start >= run.vas.len() {
+                if start >= run.queue.total {
                     exhausted = true;
                     break;
                 }
                 chunk_idx = start;
-                chunk_end = (start + CLAIM).min(run.vas.len());
+                chunk_end = (start + CLAIM).min(run.queue.total);
                 // Full mode: persist the claimed end BEFORE compiling any
                 // of it. A panic=abort lowerer crash then resumes after
                 // this chunk instead of crash-looping on the same VA.
@@ -497,7 +751,7 @@ fn worker(
                     break 'outer;
                 }
             }
-            let idx = chunk_idx;
+            let idx = run.queue.map(chunk_idx);
             chunk_idx += 1;
             let va = run.vas[idx];
             if eng.nt_table.contains_quiet(va) {
@@ -533,25 +787,47 @@ fn worker(
         }
         if thread_idx == 0 {
             let published = run.published.load(Ordering::Relaxed);
+            let done = run.processed.load(Ordering::Relaxed);
             if last_progress.elapsed() >= Duration::from_secs(15)
-                || published - last_progress_published >= 4096
+                || published.saturating_sub(last_progress_published) >= 4096
+                || done.saturating_sub(last_progress_done) >= 8192
             {
                 run.progress(eng, "progress");
                 last_progress = Instant::now();
                 last_progress_published = published;
+                last_progress_done = done;
             }
         }
-        if duty == Duty::Half {
-            std::thread::sleep(Duration::from_millis(SLICE_MS));
-            active += Duration::from_millis(SLICE_MS);
+        if duty != Duty::Background {
+            was_background = false;
+        }
+        match duty {
+            Duty::Half => {
+                std::thread::sleep(Duration::from_millis(SLICE_MS));
+                active += Duration::from_millis(SLICE_MS);
+            }
+            Duty::Background => {
+                std::thread::sleep(Duration::from_millis(SLICE_MS * 3));
+                active += Duration::from_millis(SLICE_MS * 3);
+            }
+            _ => {}
         }
     }
     let _ = flush(&mut batch, &mut batch_bytes);
     if run.workers_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Verified-complete only when the whole queue (tail + verification
+        // prefix) was examined with no stop and no cache-append failure.
+        // Anything else persists the claim checkpoint unverified, so the
+        // next session re-examines whatever may not have landed.
+        let complete = run.mode_all
+            && run.processed.load(Ordering::Relaxed) >= run.queue.total
+            && !run.stop_requested()
+            && run.cache_failed.load(Ordering::Relaxed) == 0;
         if run.mode_all {
-            let _ = run.checkpoint(run.next.load(Ordering::Relaxed).min(run.entries));
+            let _ = run.checkpoint_forced(
+                run.next.load(Ordering::Relaxed).min(run.queue.total), complete);
         }
-        run.progress(eng, "end");
+        run.progress(eng, if complete { "complete" } else { "end" });
         let reason = run
             .stop_reason
             .lock()
@@ -560,7 +836,7 @@ fn worker(
         eprintln!(
             "[jit-pre] end reason={reason} mode={} processed={}/{} elapsed={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={}",
             if run.mode_all { "all_pdata" } else { "manifest" },
-            run.processed.load(Ordering::Relaxed).min(run.entries),
+            run.display_progress().0,
             run.entries,
             run.start.elapsed().as_secs(),
             run.published.load(Ordering::Relaxed),
@@ -664,7 +940,7 @@ fn maybe_spawn_inner(
     let mode_all = std::env::var("W64_JIT_PRECOMPILE_ALL")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let (vas, manifest_name, cap_funcs, resume_next, state_path) = if mode_all {
+    let (vas, manifest_name, cap_funcs, resume_next, state_path, queue, counters) = if mode_all {
         if cancel_path.exists() {
             eprintln!("[jit-pre] off reason=all_cancelled loaded={loaded} cancel_file={}", cancel_path.display());
             return;
@@ -677,34 +953,41 @@ fn maybe_spawn_inner(
             return;
         }
         let state_path = cache_dir_path.join(format!("precompile_all-{pe_sha16}.state"));
-        let mut resume_next = 0usize;
+        // No loaded cache = nothing to resume against: a state file left
+        // behind by a cleared/replaced cache must not skip entries.
+        let mut state = SweepState::default();
         if loaded > 0 {
             if let Ok(txt) = std::fs::read_to_string(&state_path) {
-                let mut state_entries = 0usize;
-                let mut state_next = 0usize;
-                for line in txt.lines() {
-                    if let Some(v) = line.strip_prefix("entries=") {
-                        state_entries = v.trim().parse().unwrap_or(0);
-                    } else if let Some(v) = line.strip_prefix("next=") {
-                        state_next = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                if state_entries == vas.len() {
-                    resume_next = state_next.min(vas.len());
+                let parsed = SweepState::parse(&txt);
+                if parsed.entries == vas.len() {
+                    state = parsed;
                 }
             }
         }
-        if resume_next >= vas.len() {
+        let resume_next = state.next.min(vas.len());
+        let verify_next = state.verify_next.min(vas.len());
+        if resume_next >= vas.len() && (state.verified || verify_next >= vas.len()) {
+            // Tail done AND verification done (or a state written by the
+            // verified-complete path). A pre-verification state file has
+            // verified=0/verify_next=0 and falls through to one
+            // verification pass instead of claiming complete with holes.
+            if !state.verified {
+                let done = SweepState { verified: true, next: vas.len(),
+                    verify_next: vas.len(), ..state };
+                let _ = std::fs::write(&state_path, done.body());
+            }
             eprintln!(
-                "[jit-pre] off reason=all_complete entries={} loaded={loaded} state={} (clear JIT cache or delete state to redo)",
+                "[jit-pre] off reason=all_complete entries={} loaded={loaded} verified=1 state={} (clear JIT cache or delete state to redo)",
                 vas.len(), state_path.display()
             );
             let _ = std::fs::write(&progress_path, format!(
-                "mode=all_pdata processed={} entries={} percent=100.0 tag=complete\n",
-                vas.len(), vas.len()
+                "mode=all_pdata processed={} entries={} percent=100.0 published={} skip_cached={} decode_err={} compile_err={} cache_failed=0 eta_s=0 phase=verify tag=complete\n",
+                vas.len(), vas.len(), state.published, state.skip_cached,
+                state.decode_err, state.compile_err
             ));
             return;
         }
+        let queue = SweepQueue::full(vas.len(), resume_next, verify_next);
         // Honest estimate from this device's own cache: current record
         // average projected over the remaining entries, and a deliberately
         // wide little-core rate range. Progress lines refine ETA from the
@@ -715,8 +998,9 @@ fn maybe_spawn_inner(
         let uncached_approx = vas.len().saturating_sub(loaded.min(vas.len()));
         let projected_mib = (cache_bytes + uncached_approx as u64 * avg_rec) / (1024 * 1024);
         eprintln!(
-            "[jit-pre] all estimate entries={} loaded={loaded} resume_next={resume_next} remaining_approx={remaining} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty (measured ETA in progress)",
+            "[jit-pre] all estimate entries={} loaded={loaded} resume_next={resume_next} verify_next={verify_next} queue_total={} remaining_approx={remaining} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty (measured ETA in progress; verification prefix is mostly cache hits)",
             vas.len(),
+            queue.total,
             cache::cache_max_bytes() / (1024 * 1024),
             remaining / 100 / 60,
             remaining / 50 / 60,
@@ -728,6 +1012,8 @@ fn maybe_spawn_inner(
             entries as u64,
             resume_next,
             Some(state_path),
+            queue,
+            state,
         )
     } else {
         let Some((manifest_path, vas)) = cache::stale_manifest(
@@ -764,18 +1050,19 @@ fn maybe_spawn_inner(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| manifest_path.display().to_string());
-        (vas, manifest_name, cap_funcs, 0, None)
+        let queue = SweepQueue::plain(vas.len());
+        (vas, manifest_name, cap_funcs, 0, None, queue, SweepState::default())
     };
     let entries = vas.len();
     let run = Arc::new(Run {
         vas,
-        next: AtomicUsize::new(resume_next),
-        published: AtomicU64::new(0),
+        next: AtomicUsize::new(0),
+        published: AtomicU64::new(counters.published),
         published_bytes: AtomicU64::new(0),
         dup_dropped: AtomicU64::new(0),
-        skip_cached: AtomicU64::new(0),
-        decode_err: AtomicU64::new(0),
-        compile_err: AtomicU64::new(0),
+        skip_cached: AtomicU64::new(counters.skip_cached),
+        decode_err: AtomicU64::new(counters.decode_err),
+        compile_err: AtomicU64::new(counters.compile_err),
         cpu_ms: AtomicU64::new(0),
         publish_max_us: AtomicU64::new(0),
         workers_left: AtomicUsize::new(threads),
@@ -786,13 +1073,16 @@ fn maybe_spawn_inner(
         entries,
         mode_all,
         resume_next,
-        processed: AtomicUsize::new(resume_next),
+        processed: AtomicUsize::new(0),
         cache_failed: AtomicU64::new(0),
         state_path,
         cancel_path: if mode_all { Some(cancel_path) } else { None },
         progress_path: Some(progress_path),
         checkpoint_lock: Mutex::new(()),
-        checkpointed: AtomicUsize::new(resume_next),
+        checkpointed: AtomicUsize::new(0),
+        queue,
+        last_checkpoint_sync: Mutex::new(None),
+        last_progress_write: Mutex::new(None),
     });
     if eng.pre_gen.load(Ordering::Relaxed) != gen {
         eprintln!("[jit-pre] off reason=reinit_during_scan");
@@ -833,5 +1123,64 @@ mod tests {
             code_hi: 0x14010_0000,
         };
         assert_eq!(pdata_vas(&pe), vec![0x14000_1000, 0x14000_2000]);
+    }
+
+    #[test]
+    fn sweep_queue_tail_then_verify_covers_every_entry_once() {
+        // Log-shaped resume: checkpoint ahead of the durable cache.
+        let q = SweepQueue::full(270_706, 190_272, 0);
+        assert_eq!(q.total, 270_706);
+        assert!(!q.verify_only());
+        assert_eq!(q.map(0), 190_272);
+        assert_eq!(q.map(80_433), 270_705);
+        assert_eq!(q.map(80_434), 0); // verification prefix starts
+        assert_eq!(q.map(270_705), 190_271);
+        let mut seen = vec![false; 270_706];
+        for v in 0..q.total {
+            let idx = q.map(v);
+            assert!(!seen[idx], "entry {idx} examined twice");
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&x| x));
+    }
+
+    #[test]
+    fn sweep_queue_checkpoint_state_transitions() {
+        let q = SweepQueue::full(1000, 700, 0);
+        assert_eq!(q.checkpoint_state(0, 1000), (700, 0));
+        assert_eq!(q.checkpoint_state(300, 1000), (1000, 0));
+        assert_eq!(q.checkpoint_state(301, 1000), (1000, 1));
+        assert_eq!(q.checkpoint_state(1000, 1000), (1000, 700));
+        // Died during verification: resume verification where it stopped.
+        let q = SweepQueue::full(1000, 1000, 700);
+        assert!(q.verify_only());
+        assert_eq!(q.total, 300);
+        assert_eq!(q.map(0), 700);
+        assert_eq!(q.checkpoint_state(64, 1000), (1000, 764));
+        // Fresh sweep: no prefix to verify.
+        let q = SweepQueue::full(1000, 0, 0);
+        assert_eq!(q.total, 1000);
+        assert_eq!(q.map(999), 999);
+        assert_eq!(q.checkpoint_state(1000, 1000), (1000, 0));
+    }
+
+    #[test]
+    fn sweep_state_old_format_parses_unverified_and_roundtrips() {
+        // Pre-verification state file from the 0.5.1 log era.
+        let old = "entries=270706\nnext=190272\npublished=19649\nskip_cached=3869\ndecode_err=0\ncompile_err=0\n";
+        let st = SweepState::parse(old);
+        assert_eq!(st.entries, 270_706);
+        assert_eq!(st.next, 190_272);
+        assert_eq!(st.verify_next, 0);
+        assert!(!st.verified);
+        assert_eq!(st.published, 19_649);
+        assert_eq!(st.skip_cached, 3_869);
+        let done = SweepState { verified: true, next: 270_706,
+            verify_next: 270_706, ..st };
+        let rt = SweepState::parse(&done.body());
+        assert!(rt.verified);
+        assert_eq!(rt.next, 270_706);
+        assert_eq!(rt.verify_next, 270_706);
+        assert_eq!(rt.published, 19_649);
     }
 }

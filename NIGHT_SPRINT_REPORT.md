@@ -188,3 +188,164 @@ OFF só loga).
   publicamente. Nada mudou nisso aqui.
 - Esta é uma branch **experimental**: nada foi commitado/pushado na estável, e a
   build é disparada com `publish_release=false` (só artefato, sem Release).
+
+
+## Adendo 0.5.3-exp/44 — itens 1+4 do dono (sweep .pdata + cache embutido)
+
+Base: log `re7-log-20261215-220304` (0.5.1-mali, `jitPrecompileAll=true`,
+`loaded=239983`, `resume_next=190272`, progresso em arquivo parado em
+189541/270706 = 70%, sessão encerrada aos ~10 s após `paused`).
+
+### Diagnóstico (item 1 — sweep não completa/persiste)
+
+- O checkpoint é *claim-ahead* (gravado antes de compilar o chunk, anti
+  crash-loop de função veneno) e corria à frente do cache durável:
+  chunks reivindicados e não compilados, batches não publicados e
+  appends ainda não sincronizados quando o processo morre viravam
+  **buracos permanentes** — o sweep chegava a 100% com funções faltando,
+  e o `next` persistido nunca voltava neles.
+- Contadores `published/skip_cached` eram por sessão (o cabeçalho mostrava
+  19649 publicados para 189541 processados), o arquivo de progresso
+  ficava até 15 s atrás do estado, o fsync do checkpoint a cada claim de
+  64 entradas pagava preço de FUSE, e em background o sweep **parkava
+  para sempre**; pior, o sinal presents/paused parava de ser alimentado
+  após 600 s, deixando o duty refém de eventos de lifecycle.
+
+### Correção (item 1)
+
+- **Passe de verificação**: cada sessão examina todas as entradas uma
+  vez — primeiro a cauda retomada `[next, entries)`, depois o prefixo já
+  checkpointado `[0, next)`, onde entrada realmente cacheada é
+  `skip_cached` barato e só buraco compila (reusa o cache, não recarrega
+  nada). `verified=1` só é gravado com a fila inteira examinada sem stop
+  e sem falha de append; morte durante a verificação retoma por
+  `verify_next` com a mesma proteção anti-poison. Estado antigo (sem
+  `verified`) agenda uma verificação em vez de declarar completo.
+- Contadores cumulativos restaurados do estado; cap de funções não para
+  mais o modo full; fsync do checkpoint no máximo a cada 10 s (forçado
+  em background/fim — morte do processo preserva page cache); progresso
+  no máximo ~2 s velho, com `phase=sweep|verify`.
+- Background: sweep opt-in continua em 1 thread little a ¼ de duty
+  (checkpoint+progresso forçados ao entrar), em vez de parkar; sinal
+  presents/paused alimentado a cada 2 s pela vida do processo.
+
+### Diagnóstico + correção (item 4 — cache embutido não funciona)
+
+- A extração do asset só acontecia com `jit_cache` **totalmente vazio**:
+  qualquer bookkeeping do sweep (`precompile_all.state/.progress/
+  .cancel`) ou cache-stub de um primeiro boot crashado bloqueava para
+  sempre; e uma tentativa falha era lembrada para sempre pelo tamanho
+  do asset. Agora a condição é **payload utilizável**
+  (`re2jit-*.bin` > 1 MiB), falha retenta após 30 min ou em versão nova
+  (cancelamento do usuário não envenena), limpar o cache JIT esquece a
+  tentativa e extrai na hora, e `onResume` re-checa.
+- O arquivo do Drive é **TAR com nome .zip**: a CI convertia para o
+  asset, mas o download dentro do app exigia PK e falhava sempre.
+  Verificação e extrator agora farejam ZIP vs TAR (leitor ustar mínimo:
+  prefix, GNU longname, pax path, checksum de header) com as mesmas
+  regras de caminho/limites; `precompile_all.cancel` importado é
+  removido (não desliga o sweep do aparelho) e arquivo sem payload JIT
+  real é rejeitado.
+- CI: conversão aceita cache aninhado em árvore de dados inteira,
+  valida payload > 64 KiB, remove o cancel, `dxvk269_cache` opcional.
+
+### Verificações locais do adendo
+
+- `cargo test --locked --manifest-path jit/Cargo.toml --lib`: 20/20
+  (3 novos: fila cauda+verificação cobre cada entrada uma vez nos
+  números do log, transições de checkpoint/`verify_next`, estado antigo
+  parseia como não-verificado e roundtrip).
+- Leitor TAR testado em harness de host contra tar ustar, GNU e pax
+  (nome longo), com tamanhos conferidos entrada a entrada.
+- Conversão da CI testada com fixtures: TAR aninhado com saves+cancel
+  (saves fora, cancel removido, payload presente) e ZIP sem dxvk.
+- `audit_clean_tree.py` aprovado em cada commit. **Compilação Android
+  completa continua sendo só a CI** (sem SDK local); comportamento no
+  aparelho só o log prova: procurar `[jit-pre] start ... queue_total=`,
+  `sweep_phase=verify`, `tag=complete`/`verified=1` e, numa instalação
+  limpa ou após limpar o cache JIT, a extração do cache embutido.
+- Resolução/swapchain/`ResizeBuffers` e `re7.exe` intocados; branch
+  estável intocada; nada pushado sem ordem do dono.
+
+## Adendo 0.5.4-exp/45 — itens 2+3 do dono (fundo animado + aba GameHub) e ressalvas do cache
+
+### Item 2 — fundo da casa animado (`HeroBackgroundView`)
+
+- Cena da casa à noite desenhada só com primitivas vetoriais de canvas
+  (zero bitmap, zero peso de imagem no APK), nas cores do hero atual:
+  lua crescente com nuvens derivando, estrelas cintilando, silhueta da
+  casa com janelas âmbar tremulando, lamparina da varanda, árvores
+  mortas, cerca quebrada, bandas de névoa derivando e partículas
+  subindo.
+- Barato pra Mali-G57: teto ~30 fps, paints/paths/tabelas
+  pré-alocados, nenhuma alocação no `onDraw`; para quando sai da tela,
+  pausa com a aba de configurações aberta ou o Launcher pausado, e
+  vira um frame estático com redução de movimento do sistema
+  (animator scale 0). Decorativo: sem toque, sem foco de acessibilidade.
+- Enquadramento landscape: lua/telhado fora do HUD superior, primeiro
+  plano cortado atrás do dock inferior. **Visual não provado no
+  aparelho** — é interpretação vetorial da foto do Model 2, conferir no
+  print do dono e ajustar composição se ele pedir.
+
+### Item 3 — aba de configurações estilo GameHub
+
+- O painel Advanced vira folha com abas **Graphics / Performance /
+  Driver & Controls / Data & Cache / Tools**, linhas de lista em
+  largura total, aba selecionada vermelha, mesmas cores verde-preto /
+  osso / âmbar do hero. Voltar fecha a folha; cada aba guarda a
+  posição de rolagem. Rótulos novos em EN+DE.
+- Compatibilidade estrutural: os 38 botões existentes são os mesmos
+  objetos reparentados nas páginas — listeners, chaves/valores de
+  preferência e lógica de habilitar/desabilitar intactos. Só
+  containers e estilo de linha são novos.
+
+### Ressalvas do cache (revisão do item 4)
+
+- **Sucesso registrado:** a importação aceita payload JIT > 64 KiB mas
+  o teste de cache utilizável exige > 1 MiB, e sucesso nunca era
+  gravado — cache válido pequeno lia como "sem cache" e o embutido
+  re-extraía por cima a cada resume. Agora sucesso grava marcador
+  (por pacote + geral, esquecido só ao limpar o cache JIT).
+- **DXVK quente preservado:** importação automática não substitui mais
+  um `dxvk269_cache` não-vazio do aparelho (pode estar quente de
+  gameplay com o lado JIT sendo stub); replace manual/download
+  confirmado continua trocando as duas pastas.
+- **Cancel pegajoso:** cancelar uma importação automática fica
+  registrado na mesma janela de 30 min da falha, em vez de reiniciar
+  no próximo `onResume`; versão nova ou limpar o JIT tenta de novo.
+- **TAR truncado é erro:** TAR cortado após uma entrada completa (sem
+  marcador de fim) ou dentro de uma entrada agora falha com erro
+  localizado de arquivo truncado na verificação e na extração, em vez
+  de instalar cache parcial como sucesso.
+
+### Verificações locais do adendo 0.5.4
+
+- Parse Java (parser do JDK 25) de `Launcher.java` +
+  `HeroBackgroundView.java`; XML de strings válido com paridade
+  EN/DE 228/228, sem duplicatas; conferência de que os 38 botões de
+  configuração estão nas abas (fora só hero/cancel/fechar).
+- `audit_clean_tree.py` aprovado em cada commit. **Compilação Android
+  completa continua sendo só a CI** (sem SDK local) e nada foi
+  pushado: commits locais na branch exp aguardando revisão + ordem.
+- Resolução/swapchain/`ResizeBuffers`, `re7.exe` e proteções validadas
+  (VRAM 1800, `gplAsyncCache=False`, `minSwapchainLatency=False`,
+  `mali_crash_log.txt`) intocados.
+
+## Adendo 0.5.5-exp/46 — voltar fecha a folha de configurações
+
+- A folha de configurações só tratava `onBackPressed`, mas com
+  predictive back (gesto, padrão no targetSdk 35) o sistema entrega o
+  voltar ao `OnBackInvokedCallback` — sem callback registrado no
+  Launcher, deslizar pra voltar com a folha aberta saía do app em vez
+  de fechar a folha.
+- Correção espelhando a `Re7Activity`: callback registrado no
+  `onCreate` (antes de qualquer retorno antecipado, API 33+),
+  desregistrado no `onDestroy`, `enableOnBackInvokedCallback=true`
+  explícito na activity do Launcher no manifest, e caminho único
+  `handleBack()` pros dois gestos/botão: folha aberta fecha a folha;
+  folha fechada sai do Launcher.
+- Este push leva junto os itens locais 0.5.3-exp/44 e 0.5.4-exp/45
+  (cache, fundo animado, aba GameHub) que ainda não estavam no remoto.
+  Resolução/swapchain/`ResizeBuffers`, `re7.exe` e proteções validadas
+  intocados. Prova é no aparelho: abrir Configurações avançadas,
+  deslizar pra voltar e a folha fecha sem sair do app.

@@ -163,9 +163,14 @@ static void *cache_save_thread(void *arg)
     /* 0.4.5: first save at 60 s (boot compiles most pipelines early; killing the
      * app before the old 300 s tick lost them), then every 300 s.
      * 0.4.6: also feed the JIT precompile duty-cycle a phase signal
-     * (presents + paused) every 2 s for its 600 s window; save times are
-     * unchanged (60 s, 360 s, 660 s, then every 300 s). */
-    for (int t = 0; t < 600; t += 2) {
+     * (presents + paused) every 2 s; save times are unchanged
+     * (60 s, 360 s, 660 s, then every 300 s).
+     * The note feed must NOT stop at 600 s: the manifest window ends
+     * there, but the opt-in .pdata sweep runs for tens of minutes and
+     * its background/foreground duty depends on a fresh paused flag.
+     * Freezing the signal left duty decisions to lifecycle events alone
+     * (a missed foreground event parked the sweep for the session). */
+    for (int elapsed = 0;; elapsed += 2) {
         /* System+Mali pipeline-cache guard: reaching a present proves the
          * native driver validated/used the cache, so clear the incomplete-
          * boot marker; a crash before this leaves it for the next boot. */
@@ -177,20 +182,12 @@ static void *cache_save_thread(void *arg)
         if (w64_jit_precompile_note)
             w64_jit_precompile_note((unsigned long long)hp_present_count(), g_w64_paused);
         sleep(2);
-        int elapsed = t + 2;
-        if (elapsed == 60 || elapsed == 360) {
+        int t = elapsed + 2;
+        if (t == 60 || t == 360 || (t >= 660 && (t - 660) % 300 == 0)) {
             if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
             if (w64_jit_cache_sync) w64_jit_cache_sync();
-            if (elapsed == 60) w64_log("[boot] phase=cache_save_60s");
+            if (t == 60) w64_log("[boot] phase=cache_save_60s");
         }
-    }
-    sleep(60);
-    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
-    if (w64_jit_cache_sync) w64_jit_cache_sync();
-    for (;;) {
-        sleep(300);
-        if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
-        if (w64_jit_cache_sync) w64_jit_cache_sync();
     }
     return NULL;
 }

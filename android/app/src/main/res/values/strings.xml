@@ -165,6 +165,7 @@
     <string name="status_cache_import_too_large">cache ZIP is too large</string>
     <string name="status_cache_import_no_space">not enough free storage for the cache</string>
     <string name="status_cache_import_exists">cache already exists and was not replaced</string>
+    <string name="status_cache_import_truncated">cache archive is truncated (download or copy incomplete)</string>
     <string name="status_cache_embedded_extracting">Extracting integrated game cache…</string>
     <string name="status_cache_embedded_progress">Extracting integrated game cache: %1$s MB extracted (%2$d%%)</string>
     <string name="status_cache_embedded_progress_unknown">Extracting integrated game cache: %1$s MB extracted</string>
@@ -203,6 +204,11 @@
     <string name="hero_advanced_settings">Advanced Settings</string>
     <string name="hero_play">▶  PLAY</string>
     <string name="hero_close">✕ Close</string>
+    <string name="settings_tab_graphics">Graphics</string>
+    <string name="settings_tab_performance">Performance</string>
+    <string name="settings_tab_driver">Driver &amp; Controls</string>
+    <string name="settings_tab_data">Data &amp; Cache</string>
+    <string name="settings_tab_tools">Tools</string>
     <string name="quick_title">QUICK MENU // MALI EDITION</string>
     <string name="quick_subtitle">v%1$s • GAME RUNNING • JIT CACHE ACTIVE</string>
     <string name="quick_touch">Touch Controls</string>
