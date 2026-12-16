@@ -28,6 +28,7 @@ void hp_wsi_pause(int paused, int wait_ms);
 void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void w64_jit_cache_sync(void) __attribute__((weak));
 void w64_jit_precompile_note(unsigned long long presents, int paused) __attribute__((weak));
+void hp_set_fps_cap(int cap) __attribute__((weak));
 void re2LoadCustomVulkanDriver(const char *tempDir);
 void *re2GetVulkanInstanceProcAddr(void);
 const char *re2GetVulkanDriverSummary(void);
@@ -566,6 +567,12 @@ JNIEXPORT jint JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetBootStage(JNI
 /* Called from Re7Activity.onDestroy before killProcess: flush the JIT code
  * cache and DXVK pipeline cache to stable storage so a back-button exit
  * never loses compiled functions/pipelines since the last periodic save. */
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSetFpsCap(JNIEnv *env, jclass cls, jint cap)
+{
+    (void)env; (void)cls;
+    if (hp_set_fps_cap) hp_set_fps_cap((int)cap);
+}
+
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSyncCaches(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;

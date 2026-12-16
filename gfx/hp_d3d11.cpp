@@ -713,6 +713,20 @@ static uint64_t mono_us() { return mono_ns() / 1000ull; }
  * (default 50 us, only to absorb wakeup jitter). Kill-switch / A/B knob:
  * HP_PACER_SPIN_US=<us> (400 = pre-0.4.4 behaviour, 0 = pure sleep, clamped to
  * 0..1000). The effective value is logged once at pacer init. */
+static std::atomic<int> g_fps_cap_override{-1};
+extern "C" void hp_set_fps_cap(int cap) {
+    if (cap < 0) cap = 0;
+    if (cap > 240) cap = 240;
+    g_fps_cap_override.store(cap, std::memory_order_relaxed);
+    w64_log("[dxgi] frame pacer cap set live: %d fps", cap);
+}
+static int effective_fps_cap() {
+    int ovr = g_fps_cap_override.load(std::memory_order_relaxed);
+    if (ovr >= 0) return ovr;
+    const char* e = getenv("HP_FPS_LIMIT");
+    if (!e || !*e) e = getenv("W64_FPS_CAP");
+    return (e && *e) ? atoi(e) : 0;
+}
 static void pace_frame_if_capped() {
     static int cap = -2;
     static int spin_us = 50;
@@ -731,6 +745,8 @@ static void pace_frame_if_capped() {
         if (cap > 0) w64_log("[dxgi] frame pacer active: %d fps (%.2f ms), spin %d us (HP_PACER_SPIN_US)",
                              cap, 1000.0 / cap, spin_us);
     }
+    int live = effective_fps_cap();
+    if (live != cap) { cap = live; }
     if (cap <= 0) return;
     static uint64_t next_ns = 0;
     const uint64_t period_ns = 1000000000ull / (uint64_t)cap;
@@ -800,17 +816,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             if (s_prev_adpf_ns) {
                 int64_t act_ns = (int64_t)(now_ns - s_prev_adpf_ns);
                 if (act_ns > 1000000LL && act_ns < 250000000LL) {
-                    static int64_t s_tgt_ns = -1;
-                    if (s_tgt_ns < 0) {
-                        /* Same source as the pacer: HP_FPS_LIMIT override wins over
-                         * the launcher cap. Generic 1e9/cap so any cap (30/40/48/60)
-                         * gets its real target instead of falling back to 16.67 ms;
-                         * uncapped/invalid keeps the 60 fps target. */
-                        const char* ovr = getenv("HP_FPS_LIMIT");
-                        const char* e = (ovr && *ovr) ? ovr : getenv("W64_FPS_CAP");
-                        int c = (e && *e) ? atoi(e) : 60;
-                        s_tgt_ns = (c >= 10 && c <= 240) ? (1000000000LL / c) : 16666667LL;
-                    }
+                    /* Same source as the pacer, read live so a Quick Menu
+                     * cap change (30/40/60) retargets ADPF immediately. */
+                    int c = effective_fps_cap();
+                    int64_t s_tgt_ns = (c >= 10 && c <= 240) ? (1000000000LL / c) : 16666667LL;
                     g_host.adpf_report_frame(act_ns, s_tgt_ns);
                 }
             }

@@ -184,4 +184,23 @@
     <string name="hero_advanced_settings">Advanced Settings</string>
     <string name="hero_play">▶  PLAY</string>
     <string name="hero_close">✕ Close</string>
+    <string name="quick_title">QUICK MENU // MALI EDITION</string>
+    <string name="quick_subtitle">v%1$s • GAME RUNNING • JIT CACHE ACTIVE</string>
+    <string name="quick_touch">Touch Controls</string>
+    <string name="quick_hud">FPS HUD</string>
+    <string name="quick_pdata">Background .pdata</string>
+    <string name="quick_fps_cap">FPS Cap</string>
+    <string name="quick_save_cache">Save JIT Cache Now</string>
+    <string name="quick_cache_saved">Saved!</string>
+    <string name="quick_export_log">Export Log</string>
+    <string name="quick_resume">▶  RESUME GAME</string>
+    <string name="quick_on">ON</string>
+    <string name="quick_off">OFF</string>
+    <string name="quick_edit_layout">Edit Touch Layout</string>
+    <string name="quick_reset_layout">Reset Touch Layout</string>
+    <string name="quick_opacity">Touch Opacity: %1$d%%</string>
+    <string name="quick_scale">Touch Scale: %1$s×</string>
+    <string name="quick_sens">Mouse / Look Sens: %1$s×</string>
+    <string name="quick_rumble">Rumble: %1$s</string>
+    <string name="quick_log_export_failed">Log export failed: %1$s</string>
 </resources>

@@ -167,6 +167,7 @@ public class Re7Activity extends SDLActivity {
     static native int nativeGetFpsTenths();
     static native String nativeGetDxvkName();
     static native void nativeSyncCaches();
+    static native void nativeSetFpsCap(int cap);
     static native int nativeGetBootStage();
 
     @Override protected void onCreate(Bundle b) {
@@ -526,6 +527,52 @@ public class Re7Activity extends SDLActivity {
      * syncs JIT/pipeline caches and kills only this :game process, so the
      * freshly started Launcher survives. CLEAR_TOP/SINGLE_TOP reuses the
      * existing Launcher instead of stacking a second copy. */
+    private static final int EXPORT_LOG_REQ = 4711;
+
+    /* Quick Menu export: same runtime.log the Launcher exports, via the
+     * system document picker so no storage permission is needed. */
+    void exportLogFromGame() {
+        String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                .format(new java.util.Date());
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TITLE, "re7-log-" + ts + ".txt");
+        try {
+            startActivityForResult(i, EXPORT_LOG_REQ);
+        } catch (Throwable t) {
+            Toast.makeText(this, getString(R.string.quick_log_export_failed,
+                    String.valueOf(t.getMessage())), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != EXPORT_LOG_REQ || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
+        final android.net.Uri uri = data.getData();
+        new Thread(() -> {
+            try {
+                File log = new File(Launcher.userDir(this), "runtime.log");
+                byte[] bytes = new byte[0];
+                if (log.isFile()) {
+                    long len = log.length();
+                    long start = Math.max(0L, len - 2L * 1024L * 1024L);
+                    try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(log, "r")) {
+                        raf.seek(start);
+                        bytes = new byte[(int) (len - start)];
+                        raf.readFully(bytes);
+                    }
+                }
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    if (os != null) os.write(bytes);
+                }
+            } catch (Throwable t) {
+                Log.w("RE7Recomp", "quick menu log export failed: " + t);
+            }
+        }, "quick-log-export").start();
+    }
+
     void exitToLauncher() {
         if (exitToLauncherStarted || isFinishing()) return;
         exitToLauncherStarted = true;

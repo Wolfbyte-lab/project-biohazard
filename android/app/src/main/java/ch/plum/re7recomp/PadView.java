@@ -69,7 +69,10 @@ public class PadView extends View {
     private final RectF editDoneBtn = new RectF();
     private final RectF drawerRect = new RectF();
     private final RectF drawerClose = new RectF();
-    private final RectF[] drawerRows = new RectF[8];
+    private final RectF[] drawerRows = new RectF[14];
+    private int fpsCap = 30;
+    private boolean precompileAll;
+    private long cacheSavedMs = 0;
 
     private final SharedPreferences prefs;
     private boolean shown;
@@ -172,6 +175,9 @@ public class PadView extends View {
         mouseSens = prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
         rumbleMode = prefs.getInt(Launcher.PREF_RUMBLE, 3);
         showFpsOverlay = prefs.getBoolean(PREF_FPS_OVERLAY, prefs.getBoolean(Launcher.PREF_FPS_HUD, false));
+        fpsCap = prefs.getInt(Launcher.PREF_FPS, 30);
+        if (fpsCap != 30 && fpsCap != 40 && fpsCap != 60) fpsCap = (fpsCap <= 30) ? 30 : 60;
+        precompileAll = prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, false);
         loadLayout();
 
         stroke.setStyle(Paint.Style.STROKE);
@@ -302,15 +308,16 @@ public class PadView extends View {
         gearBtn.set(w - u * 3.15f, u * 0.4f, w - u * 2.2f, u * 1.2f);
         editDoneBtn.set(w / 2f + u * 2.8f, u * 0.35f, w / 2f + u * 4.7f, u * 1.15f);
 
-        /* Quick Settings Drawer panel (right side, translucent dark card) */
-        float dw = Math.min(w * 0.44f, u * 8.2f);
-        float dh = Math.min(h - u * 1.6f, u * 9.8f);
-        float dl = w - dw - u * 0.4f;
-        float dt = u * 1.35f;
+        /* Quick Menu card (centered frosted-glass card, photo layout).
+         * Overlay only: the SDL surface below is never resized. */
+        float dw = Math.min(w * 0.52f, u * 10.5f);
+        float dh = Math.min(h - u * 0.8f, u * 11.2f);
+        float dl = (w - dw) / 2f;
+        float dt = (h - dh) / 2f;
         drawerRect.set(dl, dt, dl + dw, dt + dh);
         drawerClose.set(drawerRect.right - u * 1.1f, drawerRect.top + u * 0.2f,
                         drawerRect.right - u * 0.25f, drawerRect.top + u * 0.95f);
-        float headerH = u * 1.15f;
+        float headerH = u * 1.45f;
         float pad = u * 0.22f;
         float rowH = (dh - headerH - pad * (drawerRows.length + 1)) / drawerRows.length;
         for (int i = 0; i < drawerRows.length; i++) {
@@ -349,12 +356,15 @@ public class PadView extends View {
                 fps10 = Re7Activity.nativeGetFpsTenths();
                 dxvk = Re7Activity.nativeGetDxvkName();
             } catch (Throwable ignored) { }
-            String label = String.format(Locale.US, "%.1f FPS · DXVK %s", fps10 / 10.0f, dxvk != null ? dxvk : "?");
+            float fps = fps10 / 10.0f;
+            String label = fps > 0.5f
+                    ? String.format(Locale.US, "●  %.0f FPS  |  %.1f ms", fps, 1000.0f / fps)
+                    : "●  -- FPS  |  -- ms";
             float tw = smallText.measureText(label);
             float u = Math.min(viewW, viewH) / 12f;
             RectF pill = new RectF(u * 0.4f, u * 0.38f, u * 0.95f + tw, u * 1.10f);
-            fill.setColor(Color.argb(145, 16, 14, 18));
-            stroke.setColor(Color.argb(140, 218, 56, 58));
+            fill.setColor(Color.argb(153, 8, 8, 10));
+            stroke.setColor(Color.argb(90, 255, 255, 255));
             cv.drawRoundRect(pill, 12, 12, fill);
             cv.drawRoundRect(pill, 12, 12, stroke);
             smallText.setColor(Color.argb(240, 245, 242, 238));
@@ -367,7 +377,7 @@ public class PadView extends View {
         cv.drawRoundRect(gearBtn, 12, 12, fill);
         cv.drawRoundRect(gearBtn, 12, 12, stroke);
         smallText.setColor(Color.argb(235, 255, 255, 255));
-        cv.drawText("⚙", gearBtn.centerX(), gearBtn.centerY() + smallText.getTextSize() / 3f, smallText);
+        cv.drawText(drawerOpen ? "✕" : "❚❚", gearBtn.centerX(), gearBtn.centerY() + smallText.getTextSize() / 3f, smallText);
 
         fill.setColor(Color.argb(105, 0, 0, 0));
         cv.drawRoundRect(toggle, 12, 12, fill);
@@ -433,17 +443,31 @@ public class PadView extends View {
         }
     }
 
-    private void drawQuickDrawer(Canvas cv) {
-        fill.setColor(Color.argb(225, 18, 16, 20));
-        stroke.setColor(Color.argb(210, 218, 56, 58));
-        cv.drawRoundRect(drawerRect, 20, 20, fill);
-        cv.drawRoundRect(drawerRect, 20, 20, stroke);
+    private String onOff(boolean v) {
+        return getContext().getString(v ? R.string.quick_on : R.string.quick_off);
+    }
 
-        String dxvk = "";
-        try { dxvk = Re7Activity.nativeGetDxvkName(); } catch (Throwable ignored) { }
+    private void drawQuickDrawer(Canvas cv) {
         float u = Math.min(viewW, viewH) / 12f;
-        leftText.setColor(Color.rgb(236, 92, 94));
-        cv.drawText("Quick Settings  ·  DXVK " + dxvk, drawerRect.left + u * 0.4f, drawerRect.top + u * 0.72f, leftText);
+        /* Dim backdrop + centered frosted graphite card, red-amber accents. */
+        fill.setColor(Color.argb(120, 0, 0, 0));
+        cv.drawRect(0, 0, viewW, viewH, fill);
+        fill.setColor(Color.argb(238, 22, 20, 24));
+        stroke.setColor(Color.argb(200, 201, 58, 34));
+        cv.drawRoundRect(drawerRect, 24, 24, fill);
+        cv.drawRoundRect(drawerRect, 24, 24, stroke);
+
+        leftText.setColor(Color.rgb(245, 240, 236));
+        leftText.setTextSize(u * 0.42f);
+        cv.drawText(getContext().getString(R.string.quick_title),
+                drawerRect.left + u * 0.45f, drawerRect.top + u * 0.62f, leftText);
+        leftText.setTextSize(u * 0.30f);
+        leftText.setColor(Color.rgb(190, 160, 150));
+        String ver = "";
+        try { ver = BuildConfig.VERSION_NAME; } catch (Throwable ignored) { }
+        cv.drawText(getContext().getString(R.string.quick_subtitle, ver),
+                drawerRect.left + u * 0.45f, drawerRect.top + u * 1.08f, leftText);
+        leftText.setTextSize(u * 0.35f);
 
         fill.setColor(Color.argb(150, 60, 54, 58));
         stroke.setColor(Color.argb(170, 255, 255, 255));
@@ -452,27 +476,51 @@ public class PadView extends View {
         smallText.setColor(Color.WHITE);
         cv.drawText("✕", drawerClose.centerX(), drawerClose.centerY() + smallText.getTextSize() / 3f, smallText);
 
+        boolean saved = cacheSavedMs != 0
+                && android.os.SystemClock.uptimeMillis() - cacheSavedMs <= 2500;
         String[] labels = {
-            "Edit Touch Layout:  " + (editMode ? "Editing..." : "Tap to Drag"),
-            "Reset Touch Layout",
-            String.format(Locale.US, "Touch Opacity:  %d%%", Math.round(touchOpacity * 100f)),
-            String.format(Locale.US, "Touch Scale:  %.2f×", touchScale),
-            String.format(Locale.US, "Mouse / Look Sens:  %.2f×", mouseSens),
-            "Rumble:  " + rumbleLabel(),
-            "FPS Overlay:  " + (showFpsOverlay ? "On" : "Off"),
+            getContext().getString(R.string.quick_touch) + "        " + onOff(shown),
+            getContext().getString(R.string.quick_hud) + "        " + onOff(showFpsOverlay),
+            getContext().getString(R.string.quick_pdata) + "        " + onOff(precompileAll),
+            getContext().getString(R.string.quick_fps_cap) + "        "
+                    + (fpsCap == 30 ? "[ 30 ]" : "30") + "  |  "
+                    + (fpsCap == 40 ? "[ 40 ]" : "40") + "  |  "
+                    + (fpsCap == 60 ? "[ 60 ]" : "60"),
+            getContext().getString(saved ? R.string.quick_cache_saved : R.string.quick_save_cache),
+            getContext().getString(R.string.quick_export_log),
+            getContext().getString(R.string.quick_edit_layout),
+            getContext().getString(R.string.quick_reset_layout),
+            getContext().getString(R.string.quick_opacity, Math.round(touchOpacity * 100f)),
+            getContext().getString(R.string.quick_scale,
+                    String.format(Locale.US, "%.2f", touchScale)),
+            getContext().getString(R.string.quick_sens,
+                    String.format(Locale.US, "%.2f", mouseSens)),
+            getContext().getString(R.string.quick_rumble, rumbleLabel()),
             getContext().getString(exitConfirmArmed()
                     ? R.string.quick_exit_confirm : R.string.quick_exit_to_launcher),
+            getContext().getString(R.string.quick_resume),
         };
         for (int i = 0; i < drawerRows.length; i++) {
             RectF rr = drawerRows[i];
-            fill.setColor(i == 7 && exitConfirmArmed() ? Color.argb(210, 218, 56, 58)
-                    : i == 0 && editMode ? Color.argb(190, 196, 132, 24)
-                    : Color.argb(155, 42, 38, 44));
-            stroke.setColor(Color.argb(110, 255, 255, 255));
+            boolean toggleOn = (i == 0 && shown) || (i == 1 && showFpsOverlay)
+                    || (i == 2 && precompileAll);
+            fill.setColor(i == 12 ? Color.argb(225, 150, 32, 22)
+                    : i == 13 ? Color.argb(220, 52, 48, 54)
+                    : toggleOn ? Color.argb(190, 96, 36, 28)
+                    : Color.argb(165, 42, 38, 44));
+            stroke.setColor(i == 13 ? Color.argb(220, 255, 177, 153)
+                    : Color.argb(110, 255, 255, 255));
             cv.drawRoundRect(rr, 12, 12, fill);
             cv.drawRoundRect(rr, 12, 12, stroke);
-            leftText.setColor(Color.rgb(242, 238, 234));
-            cv.drawText(labels[i], rr.left + u * 0.35f, rr.centerY() + leftText.getTextSize() / 3f, leftText);
+            if (i >= 12) {
+                smallText.setColor(Color.WHITE);
+                cv.drawText(labels[i], rr.centerX(),
+                        rr.centerY() + smallText.getTextSize() / 3f, smallText);
+            } else {
+                leftText.setColor(Color.rgb(242, 238, 234));
+                cv.drawText(labels[i], rr.left + u * 0.35f,
+                        rr.centerY() + leftText.getTextSize() / 3f, leftText);
+            }
         }
     }
 
@@ -491,50 +539,91 @@ public class PadView extends View {
                 && android.os.SystemClock.uptimeMillis() - exitConfirmArmedMs <= 3000;
     }
 
+    private void closeDrawer() {
+        drawerOpen = false;
+        exitConfirmArmedMs = 0;
+        if (gameSurface != null) gameSurface.requestFocus();
+        invalidate();
+    }
+
     private void handleDrawerTap(float x, float y) {
         if (!drawerRect.contains(x, y) || drawerClose.contains(x, y)) {
-            drawerOpen = false;
-            exitConfirmArmedMs = 0;
-            if (gameSurface != null) gameSurface.requestFocus();
-            invalidate();
+            closeDrawer();
             return;
         }
         for (int i = 0; i < drawerRows.length; i++) {
             if (!drawerRows[i].contains(x, y)) continue;
             switch (i) {
-            case 0: /* Edit Layout */
+            case 0: /* Touch controls show/hide */
+                shown = !shown;
+                if (!shown) release();
+                break;
+            case 1: /* FPS HUD pill */
+                showFpsOverlay = !showFpsOverlay;
+                prefs.edit().putBoolean(PREF_FPS_OVERLAY, showFpsOverlay)
+                        .putBoolean(Launcher.PREF_FPS_HUD, showFpsOverlay).apply();
+                removeCallbacks(fpsTicker);
+                postDelayed(fpsTicker, 250);
+                break;
+            case 2: /* Background .pdata precompile: pref for next launch;
+                     * turning off also drops the cancel file the running
+                     * sweep polls, so it stops in this session too. */
+                precompileAll = !precompileAll;
+                prefs.edit().putBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, precompileAll).apply();
+                try {
+                    java.io.File cancel = new java.io.File(
+                            Launcher.jitCacheDir((android.app.Activity) getContext()),
+                            "precompile_all.cancel");
+                    if (!precompileAll) {
+                        cancel.getParentFile().mkdirs();
+                        new java.io.FileOutputStream(cancel).close();
+                    } else if (cancel.exists()) {
+                        cancel.delete();
+                    }
+                } catch (Throwable ignored) { }
+                break;
+            case 3: /* FPS cap 30 -> 40 -> 60, applied live to the pacer */
+                fpsCap = (fpsCap == 30) ? 40 : (fpsCap == 40) ? 60 : 30;
+                prefs.edit().putInt(Launcher.PREF_FPS, fpsCap).apply();
+                try { Re7Activity.nativeSetFpsCap(fpsCap); } catch (Throwable ignored) { }
+                break;
+            case 4: /* Save JIT + pipeline caches now, with feedback */
+                try { Re7Activity.nativeSyncCaches(); } catch (Throwable ignored) { }
+                cacheSavedMs = android.os.SystemClock.uptimeMillis();
+                break;
+            case 5: /* Export log via document picker */
+                if (getContext() instanceof Re7Activity) {
+                    ((Re7Activity) getContext()).exportLogFromGame();
+                }
+                break;
+            case 6: /* Edit Layout */
                 editMode = !editMode;
                 if (editMode) { shown = true; drawerOpen = false; release(); }
                 break;
-            case 1: /* Reset Layout */
+            case 7: /* Reset Layout */
                 resetLayout();
                 break;
-            case 2: /* Opacity */
+            case 8: /* Opacity */
                 touchOpacity = nextStep(touchOpacity, OPACITIES);
                 prefs.edit().putFloat(Launcher.PREF_TOUCH_OPACITY, touchOpacity).apply();
                 break;
-            case 3: /* Scale */
+            case 9: /* Scale */
                 touchScale = nextStep(touchScale, SCALES);
                 prefs.edit().putFloat(Launcher.PREF_TOUCH_SCALE, touchScale).apply();
                 recomputeLayout();
                 break;
-            case 4: /* Mouse / Look Sensitivity */
+            case 10: /* Mouse / Look Sensitivity */
                 mouseSens = nextStep(mouseSens, SENS_STEPS);
                 prefs.edit().putFloat(Launcher.PREF_MOUSE_SENS, mouseSens).apply();
                 try { Re7Activity.nativeSetMouseSens(mouseSens); } catch (Throwable ignored) { }
                 break;
-            case 5: /* Rumble Mode */
+            case 11: /* Rumble Mode */
                 rumbleMode = (rumbleMode == 3) ? 1 : (rumbleMode == 1) ? 2 : (rumbleMode == 2) ? 0 : 3;
                 prefs.edit().putInt(Launcher.PREF_RUMBLE, rumbleMode).apply();
                 try { Re7Activity.nativeSetRumbleMode(rumbleMode); } catch (Throwable ignored) { }
                 break;
-            case 6: /* FPS Overlay */
-                showFpsOverlay = !showFpsOverlay;
-                prefs.edit().putBoolean(PREF_FPS_OVERLAY, showFpsOverlay).apply();
-                removeCallbacks(fpsTicker);
-                if (showFpsOverlay) postDelayed(fpsTicker, 250);
-                break;
-            case 7: /* Exit to Launcher: first tap arms, second within 3 s exits */
+            case 12: /* Exit to Launcher: first tap arms, second within 3 s
+                      * exits; onDestroy syncs caches before the kill. */
                 if (exitConfirmArmed()) {
                     exitConfirmArmedMs = 0;
                     drawerOpen = false;
@@ -546,6 +635,9 @@ public class PadView extends View {
                     exitConfirmArmedMs = android.os.SystemClock.uptimeMillis();
                 }
                 break;
+            case 13: /* Resume game */
+                closeDrawer();
+                return;
             }
             invalidate();
             return;

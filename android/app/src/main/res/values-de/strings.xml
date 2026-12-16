@@ -184,4 +184,23 @@
     <string name="hero_advanced_settings">Erweiterte Einstellungen</string>
     <string name="hero_play">▶  SPIELEN</string>
     <string name="hero_close">✕ Schließen</string>
+    <string name="quick_title">SCHNELLMENÜ // MALI EDITION</string>
+    <string name="quick_subtitle">v%1$s • SPIEL LÄUFT • JIT-CACHE AKTIV</string>
+    <string name="quick_touch">Touch-Steuerung</string>
+    <string name="quick_hud">FPS-HUD</string>
+    <string name="quick_pdata">Hintergrund-.pdata</string>
+    <string name="quick_fps_cap">FPS-Limit</string>
+    <string name="quick_save_cache">JIT-Cache jetzt speichern</string>
+    <string name="quick_cache_saved">Gespeichert!</string>
+    <string name="quick_export_log">Log exportieren</string>
+    <string name="quick_resume">▶  WEITERSPIELEN</string>
+    <string name="quick_on">AN</string>
+    <string name="quick_off">AUS</string>
+    <string name="quick_edit_layout">Touch-Layout bearbeiten</string>
+    <string name="quick_reset_layout">Touch-Layout zurücksetzen</string>
+    <string name="quick_opacity">Touch-Deckkraft: %1$d%%</string>
+    <string name="quick_scale">Touch-Größe: %1$s×</string>
+    <string name="quick_sens">Maus-/Blickempfindlichkeit: %1$s×</string>
+    <string name="quick_rumble">Vibration: %1$s</string>
+    <string name="quick_log_export_failed">Logexport fehlgeschlagen: %1$s</string>
 </resources>
