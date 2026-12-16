@@ -177,11 +177,15 @@ extern "C" void hp_wsi_pin_surface(void) {
     std::lock_guard<std::mutex> l(g_mu);
     static int logged = 0;
     if (!g_screen_fixed || !g_window) return;
-    uint32_t pw = g_surf_w ? g_surf_w : g_screen_w;
-    uint32_t ph = g_surf_h ? g_surf_h : g_screen_h;
+    /* The geometry must be what the producer fills. A chain smaller than the declared geometry is
+     * cropped by the compositor: the numbers inside the port all agree while the picture is a
+     * magnified crop of the top-left corner. With the chain rewritten to the render size, that is
+     * the size the queue is told, and the fullscreen layer scales it up. */
+    uint32_t pw = hp_sc_rewritten ? g_screen_w : (g_surf_w ? g_surf_w : g_screen_w);
+    uint32_t ph = hp_sc_rewritten ? g_screen_h : (g_surf_h ? g_surf_h : g_screen_h);
     if (ANativeWindow_setBuffersGeometry(g_window, (int32_t)pw, (int32_t)ph, 0) == 0) {
         g_buf_w = pw; g_buf_h = ph;
-        if (!logged++) hp_wsi_notice("[wsi] surface pinned to %ux%u for the swap chain (render %ux%u), window now %dx%d (hp)", pw, ph, g_screen_w, g_screen_h, (int)ANativeWindow_getWidth(g_window), (int)ANativeWindow_getHeight(g_window));
+        if (!logged++) hp_wsi_notice("[wsi] geometry %ux%u declared, chain %ux%u, panel %ux%u, window now %dx%d (hp)", pw, ph, g_screen_w, g_screen_h, g_surf_w, g_surf_h, (int)ANativeWindow_getWidth(g_window), (int)ANativeWindow_getHeight(g_window));
     }
 #endif
 }
