@@ -1028,10 +1028,14 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (!getenv("DXVK_CONFIG_FILE")) {
         char confp[1200];
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
+        /* Pipelines persist across launches: a scene transition that compiles a dozen new
+         * pipelines should pay for them once, not on every run. */
+        setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 1);
         FILE *cf = fopen(confp, "w");
         if (cf) {
             fprintf(cf,
                 "d3d11.disableMsaa = True\n"
+                "dxvk.enableStateCache = True\n"
                 "d3d11.relaxedBarriers = %s\n"
                 "d3d11.floatControls = False\n"
                 "dxgi.maxFrameLatency = %d\n",
