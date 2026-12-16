@@ -1013,9 +1013,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
-    /* hp: opt-in. "gpl_async" used to force async compilation on; the device was lost three
-     * frames after a run of 380 ms presents with two compiler threads running. */
-    int async_on = (strcmp(async_mode, "async") == 0);
+    /* hp: back on. The 540 log shows the 358 ms stall is CPU-side with gp=0 and cp=0 and
+     * pres=0.3 ms - it lands on a burst of new render targets and a render-pass change, which is
+     * synchronous pipeline creation, not the GPU. Compiling off the frame is what that costs. */
+    int async_on = (strcmp(async_mode, "off") != 0);
     int gpl_on = (strcmp(async_mode, "async") != 0);
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
     setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_on) ? "1" : "0", 1);
