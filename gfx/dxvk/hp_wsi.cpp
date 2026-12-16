@@ -125,18 +125,11 @@ static int hp_no_target_clamp() {
 extern "C" void hp_wsi_target_size(uint32_t* w, uint32_t* h) {
 #ifdef __ANDROID__
     std::lock_guard<std::mutex> l(g_mu);
-    /* A rewritten chain means the guest is drawing into the launcher size, so its targets are that
-     * size too - otherwise we would only shrink the final image. */
-    if (hp_sc_rewritten) {
-        if (w) *w = g_screen_w;
-        if (h) *h = g_screen_h;
-        return;
-    }
-    if (hp_no_target_clamp()) {
-        if (w) *w = g_surf_w ? g_surf_w : g_screen_w;
-        if (h) *h = g_surf_h ? g_surf_h : g_screen_h;
-        return;
-    }
+    /* Always the launcher render size, from the first frame: the guest creates its scene target
+     * before the swap chain exists, so a rule that only applies after the chain rewrite left that
+     * target at the surface size and the scene drew into 1920x1080 no matter what. The chain is
+     * rewritten to this size, the targets are this size, and the present blit scales it up to the
+     * surface. */
     if (w) *w = g_screen_w;
     if (h) *h = g_screen_h;
 #else
