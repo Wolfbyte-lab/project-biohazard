@@ -274,7 +274,6 @@ static void sw_ctx_flush(sw_ctx *c)
 }
 
 /* The launcher's render size, from runtime/src/user32.c: the movie is drawn at that size. */
-void w64_user32_screen(int *w, int *h);
 
 /* ------------------------------------------------------------------ */
 /* Video                                                               */
@@ -328,10 +327,9 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
      * texture upload all cost a quarter at half the size. Whole factors only, so the aspect
      * ratio is exact and nothing is distorted. */
     {
-        int rw = 0, rh = 0;
-        w64_user32_screen(&rw, &rh);
-        (void)rw;
-        uint32_t want_h = rh > 0 ? (uint32_t)rh : 540u;
+        /* this tree has no w64_user32_screen; 540 keeps the delivery at half height, which is
+         * what the launcher renders at here. */
+        uint32_t want_h = 540u;
         v->scale = 1u;
         while (v->scale < 4u && (v->h / (v->scale * 2u)) >= want_h) v->scale *= 2u;
     }
