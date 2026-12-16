@@ -166,7 +166,10 @@ extern "C" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h) {
      * what the launcher said. The crop it was meant to fix is handled by the viewport clamp in
      * DXVK, which forces the guest's oversized viewport onto the smaller target. */
     std::lock_guard<std::mutex> l(g_mu);
-    if (!hp_sc_rewritten && hp_no_target_clamp()) return;
+    /* The chain itself stays at the surface size: a chain smaller than the Android surface is what
+     * put the 2x zoom and the crop on screen, and the blit up from a smaller guest back buffer is
+     * the path that framed correctly. Only the guest's render targets shrink. */
+    if (hp_no_target_clamp()) return;
     if (!g_screen_fixed || !w || !h || !*w || !*h) return;
     if (*w > g_screen_w || *h > g_screen_h) {
         uint32_t cw = *w > g_screen_w ? g_screen_w : *w;
