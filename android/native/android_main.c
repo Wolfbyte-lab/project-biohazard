@@ -806,8 +806,20 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     if (mali_defaults) {
         /* Heavy fragment-shader effects off on Mali/low-RAM (verified seed keys).
          * No verified INI key for Volumetric Lighting exists in this seed, so
-         * EffectVolume is left as-is rather than inventing a key. */
-        ao = "NONE"; ssss = "OFF"; bloom = "false"; flare = "false";
+         * EffectVolume is left as-is rather than inventing a key.
+         * Post chain audit (0.5.11-exp): MotionBlurEnable=false and
+         * ChromaticAberration=false are already hardcoded in the template
+         * below for every preset; DepthOfFiledEnable (exact RE7 spelling,
+         * verified in the seed and in the exe RenderConfig key list) is
+         * forced false here too, so the Mali seed never depends on the
+         * preset table above. FilmGrain, LensDistortion, ContactShadows
+         * and Particle have NO RenderConfig INI key in RE7: FilmGrain/
+         * LensDistortion exist only as via.render.* pass classes in the
+         * exe strings, and PCFilmGrainNoise/PCLensDistortion/
+         * PCContactShadow/PCParticleLight were RE2 (2019) keys removed in
+         * the RE7 adaptation (50178d4) -- do not re-add them here.
+         * AntiAliasing is deliberately untouched: Interlaced needs TAA. */
+        ao = "NONE"; ssss = "OFF"; bloom = "false"; flare = "false"; dof = "false";
     }
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
@@ -854,8 +866,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, mali_defaults, tex, low_ram, res_idx, n_modes);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, mali_defaults, tex, low_ram, res_idx, n_modes);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
@@ -1177,9 +1189,26 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 if (is_mali_gpu)
                     w64_log("[dxvk] Mali 2.6.9: framePace=low-latency minSwapchainLatency=False");
                 /* Real key is dxvk.useEarlyDiscard (DxvkOptions), not
-                 * d3d11.*; same key already emitted for 1.10.3 above. */
-                if (mali_269_no_gpl)
-                    fprintf(cf, "dxvk.useEarlyDiscard = True\n");
+                 * d3d11.*; same key already emitted for 1.10.3 above.
+                 * zeroWorkgroupMemory/forceSampleRateShading pinned to
+                 * their DXVK defaults (False) for Mali: True would add
+                 * compute groupshared zero-init cost / per-sample shading
+                 * cost (the latter moot with disableMsaa=True in the
+                 * common block, and expensive on TBDR if MSAA ever came
+                 * back). Pinning preserves the validated behaviour
+                 * against default or per-app profile drift; no FPS gain
+                 * is claimed. dxvk.maxChunkSize is deliberately NOT
+                 * emitted: upstream removed it in 2.4.1 (dynamic chunk
+                 * sizing) and this backend is 2.6.9-gplall (base 2.6.2),
+                 * so it would be a dead key here. Same for the
+                 * non-existent dxvk.enableSampleShading. */
+                if (mali_269_no_gpl) {
+                    fprintf(cf,
+                        "dxvk.useEarlyDiscard = True\n"
+                        "d3d11.zeroWorkgroupMemory = False\n"
+                        "d3d11.forceSampleRateShading = False\n");
+                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=True zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0");
+                }
                 /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
                  * cap reported device/shared memory so texture streaming
                  * stays under the real PanVK budget. Auto only -- a manual
