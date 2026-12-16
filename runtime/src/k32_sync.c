@@ -455,17 +455,50 @@ static void VirtualQuery_(CPU *c)                       /* MEMORY_BASIC_INFORMAT
     RET(48);
 }
 
+/* ------------------------------------------------------------------ spin backoff */
+/* Staggered spin backoff shared by CS/SRW/event waits: the first 8 retries
+ * are a bare re-check (the holder is usually running on another core and
+ * releases within nanoseconds; a yield hint that early only delays the
+ * re-check), then 1 yield hint per retry, then 4. Iteration counts and
+ * the futex fallback are unchanged -- this only stops contenders from
+ * hammering the lock cache line / burning a big core while waiting.
+ * Contention counters are touched only on the contended path (never on
+ * uncontended acquire) and surface in the profiler [sys] line, next to
+ * the CPU-frequency/thermal snapshot that already lives there. */
+static inline void spin_backoff(int spin)
+{
+    if (spin < 8) return;
+    int n = spin < 32 ? 1 : 4;
+    while (n--) w64_cpu_relax();
+}
+static _Atomic uint64_t g_spin_cs_acq, g_spin_cs_futex;
+static _Atomic uint64_t g_spin_srw_acq, g_spin_srw_futex;
+static _Atomic uint64_t g_spin_ev_acq, g_spin_ev_futex;
+void w64_spin_stats(uint64_t out[6])
+{
+    out[0] = atomic_load_explicit(&g_spin_cs_acq, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_spin_cs_futex, memory_order_relaxed);
+    out[2] = atomic_load_explicit(&g_spin_srw_acq, memory_order_relaxed);
+    out[3] = atomic_load_explicit(&g_spin_srw_futex, memory_order_relaxed);
+    out[4] = atomic_load_explicit(&g_spin_ev_acq, memory_order_relaxed);
+    out[5] = atomic_load_explicit(&g_spin_ev_futex, memory_order_relaxed);
+}
+
 /* ------------------------------------------------------------------ critical sections */
 /* Lock-free 3-state atomic + Linux futex recursive CRITICAL_SECTION (Ulrich Drepper protocol:
  * 0 = unlocked, 1 = locked uncontended, 2 = locked with waiters). Uncontended Enter/Leave costs
  * 1 atomic op with zero pthread_mutex_lock overhead, plus a short 64-yield spin on contention.
  * CRITICAL_SECTION (40 bytes): DebugInfo slot holds cs_lock_t*, RecursionCount (+0xC) and
  * OwningThread (+0x10) mirrored for guest code that peeks. */
+/* One lock per 64-byte cache line: distinct CRITICAL_SECTIONs allocated
+ * back-to-back must not false-share a line (state is CASed/spun on by
+ * contenders on other cores). _Alignas(64) also rounds sizeof to 64. */
 typedef struct {
-    _Atomic uint32_t state;
+    _Alignas(64) _Atomic uint32_t state;
     _Atomic uint64_t owner;
     uint32_t rec;
 } cs_lock_t;
+_Static_assert(sizeof(cs_lock_t) == 64, "cs_lock_t must occupy one cache line");
 static pthread_mutex_t g_cs_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static cs_lock_t *cs_lock_of(uint64_t cs)
 {
@@ -474,7 +507,8 @@ static cs_lock_t *cs_lock_of(uint64_t cs)
     pthread_mutex_lock(&g_cs_init_mu);
     m = (cs_lock_t *)(uintptr_t)rd64(cs);
     if (!m || (uint64_t)(uintptr_t)m == ~0ull) {
-        m = calloc(1, sizeof *m);
+        if (posix_memalign((void **)&m, 64, sizeof *m) != 0) m = calloc(1, sizeof *m);
+        else memset(m, 0, sizeof *m);
         __atomic_store_n((uint64_t *)(uintptr_t)cs, (uint64_t)(uintptr_t)m, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_cs_init_mu);
@@ -500,13 +534,13 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
                     &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed)) {
                 atomic_store_explicit(&m->owner, me, memory_order_relaxed);
                 m->rec = 1;
+                atomic_fetch_add_explicit(&g_spin_cs_acq, 1, memory_order_relaxed);
                 return;
             }
         }
-#if defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
+        spin_backoff(spin);
     }
+    atomic_fetch_add_explicit(&g_spin_cs_futex, 1, memory_order_relaxed);
     uint32_t prev = atomic_exchange_explicit(&m->state, 2, memory_order_acquire);
     while (prev != 0) {
         syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
@@ -592,11 +626,13 @@ static void DeleteCriticalSection_(CPU *c)
  * with zero pthread_mutex overhead and zero spurious FUTEX_WAKE broadcasts.
  * state layout: 0 = unlocked, SRW_WRITER = exclusive lock, 1..0x3FFFFFFF = shared reader count. */
 #define SRW_WRITER 0x80000000u
+/* One lock per 64-byte cache line, same false-sharing reason as cs_lock_t. */
 typedef struct {
-    _Atomic uint32_t state;
+    _Alignas(64) _Atomic uint32_t state;
     _Atomic uint32_t waiters;   /* threads entering/in FUTEX_WAIT(&state, ...) */
     _Atomic uint32_t wwait;     /* writers waiting to acquire (writer preference) */
 } srw_t;
+_Static_assert(sizeof(srw_t) == 64, "srw_t must occupy one cache line");
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -607,7 +643,8 @@ static srw_t *srw_of(uint64_t p)
     pthread_mutex_lock(&g_lazy_mu);
     s = (srw_t *)(uintptr_t)rd64(p);
     if (!s) {
-        s = calloc(1, sizeof *s);
+        if (posix_memalign((void **)&s, 64, sizeof *s) != 0) s = calloc(1, sizeof *s);
+        else memset(s, 0, sizeof *s);
         __atomic_store_n((uint64_t *)(uintptr_t)p, (uint64_t)(uintptr_t)s, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_lazy_mu);
@@ -636,16 +673,20 @@ static void srw_lock_x(srw_t *s)
         return;
     atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
     for (int spin = 0; spin < 64; spin++) {
-        z = 0;
-        if (atomic_compare_exchange_weak_explicit(
-                &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
-            atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
-            return;
+        /* Load first: CASing a held lock every retry just bounces the
+         * cache line between contenders and delays the holder's release. */
+        if (atomic_load_explicit(&s->state, memory_order_relaxed) == 0) {
+            z = 0;
+            if (atomic_compare_exchange_weak_explicit(
+                    &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
+                atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_spin_srw_acq, 1, memory_order_relaxed);
+                return;
+            }
         }
-#if defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
+        spin_backoff(spin);
     }
+    atomic_fetch_add_explicit(&g_spin_srw_futex, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         uint32_t cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -674,14 +715,15 @@ static void srw_lock_s(srw_t *s)
         cur = atomic_load_explicit(&s->state, memory_order_relaxed);
         if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
             if (atomic_compare_exchange_weak_explicit(
-                    &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed))
+                    &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&g_spin_srw_acq, 1, memory_order_relaxed);
                 return;
+            }
             continue;
         }
-#if defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
+        spin_backoff(spin);
     }
+    atomic_fetch_add_explicit(&g_spin_srw_futex, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -1065,16 +1107,23 @@ static inline uint32_t event_wait_fast(wobj_t *x, uint32_t ms)
 {
     int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0) ? 256 : 32;
     for (int spin = 0; ; spin++) {
-        if (event_try_take(x)) return WAIT_OBJECT_0;
+        /* After the first try, load before the auto-reset CAS take so a
+         * crowd of spinners polls a shared line instead of CAS-hammering it. */
+        if (spin == 0 || atomic_load_explicit(&x->signaled, memory_order_relaxed) != 0) {
+            if (event_try_take(x)) {
+                if (spin > 0)
+                    atomic_fetch_add_explicit(&g_spin_ev_acq, 1, memory_order_relaxed);
+                return WAIT_OBJECT_0;
+            }
+        }
         if (ms == 0) return WAIT_TIMEOUT;
         if (spin < max_spin) {
-#if defined(__aarch64__)
-            __asm__ __volatile__("yield" ::: "memory");
-#endif
+            spin_backoff(spin);
             continue;
         }
         break;
     }
+    atomic_fetch_add_explicit(&g_spin_ev_futex, 1, memory_order_relaxed);
     uint64_t deadline = (ms == INFINITE_) ? 0 : (w64_now_ns() + (uint64_t)ms * 1000000ull);
     atomic_fetch_add_explicit(&x->waiters, 1, memory_order_seq_cst);
     for (;;) {
@@ -1394,6 +1443,7 @@ static void fls_run_callbacks(CPU *c)
 
 static void *thread_main(void *arg)
 {
+    w64_thread_affinity_reset();   /* do not inherit game-main/present placement */
     thr_t *t = arg;
     pid_t ktid = (pid_t)syscall(SYS_gettid);
     char tname[16];
@@ -1457,6 +1507,7 @@ static void CreateThread_(CPU *c)
 typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_t due_ns; uint32_t period; int armed, closing, running; pthread_t th; } tptimer_t;
 static void *tptimer_main(void *arg)
 {
+    w64_thread_affinity_reset();
     tptimer_t *t = arg;
     pthread_mutex_lock(&t->m);
     while (!t->closing) {
@@ -1837,6 +1888,7 @@ static void wtimer_disarm_handle(uint64_t h)
 static void *wtimer_dispatch_main(void *arg)
 {
     (void)arg;
+    w64_thread_affinity_reset();
     setpriority(PRIO_PROCESS, 0, -12);
     pthread_mutex_lock(&g_wtim_mu);
     for (;;) {
@@ -1950,6 +2002,7 @@ static void SetWaitableTimer_(CPU *c)
 typedef struct { uint64_t h, cb, ctx; uint32_t ms, flags; volatile int stop; } rwait_t;
 static void *rwait_main(void *arg)
 {
+    w64_thread_affinity_reset();
     rwait_t *w = arg;
     CPU *c = w64_cpu();
     while (!w->stop) {
@@ -1976,6 +2029,7 @@ static void UnregisterWait_(CPU *c) { rwait_t *w = AP(0); if (w) w->stop = 1; RE
 typedef struct { uint64_t cb, prm; uint32_t due, period; volatile int stop; } tqt_t;
 static void *tqt_main(void *arg)
 {
+    w64_thread_affinity_reset();
     tqt_t *t = arg;
     CPU *c = w64_cpu();
     usleep(t->due * 1000u);
@@ -2013,6 +2067,7 @@ static void LocalAlloc_(CPU *c) { RET((uintptr_t)heap_alloc(A(1) ? A(1) : 1, (AU
 typedef struct { uint64_t cb, ctx; int pending; pthread_mutex_t m; pthread_cond_t cv; } tpw_t;
 static void *tp_main(void *arg)
 {
+    w64_thread_affinity_reset();
     tpw_t *w = arg;
     CPU *c = w64_cpu();
     w64_call(c, w->cb, 3, 0ull, w->ctx, (uint64_t)(uintptr_t)w);
@@ -2057,31 +2112,64 @@ static uint64_t filetime_now(void)
     return EPOCH_DIFF_100NS + (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100;
 }
 /* 10 MHz ticks since process start, offset by one hour like a freshly booted PC.
- * On ARM64, read CNTVCT_EL0 directly (2 cycles, zero vDSO/syscall overhead). */
+ * On ARM64, read CNTVCT_EL0 directly (2 cycles, zero vDSO/syscall overhead),
+ * scaled by a fixed-point multiplier to exactly the 10 MHz that
+ * QueryPerformanceFrequency reports, so counter/frequency can never drift
+ * apart. The scale is initialised once under a mutex and published with a
+ * release store: the previous lazy statics raced when two guest threads
+ * made their first QPC call together (cnt0 could jump forward and the
+ * counter step backwards at boot). Call volume is counted per-thread and
+ * flushed to one atomic every 8192 calls (same TLS-batch pattern as the
+ * JIT lookup counters), logging one [qpc] line per ~4M calls so the rate
+ * is measurable from log timestamps without a hot-path atomic. */
+static uint64_t g_qpc_cnt0, g_qpc_mul, g_qpc_freq, g_qpc_t0_ns;
+static _Atomic int g_qpc_ready;
+static _Atomic uint64_t g_qpc_calls;
+static pthread_mutex_t g_qpc_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static void qpc_init_once(void)
+{
+    pthread_mutex_lock(&g_qpc_init_mu);
+    if (!atomic_load_explicit(&g_qpc_ready, memory_order_relaxed)) {
+        g_qpc_t0_ns = w64_now_ns();
+#if defined(__aarch64__)
+        uint64_t freq = 0, cnt = 0;
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+        if (freq > 0) {
+            g_qpc_freq = freq;
+            g_qpc_cnt0 = cnt;
+            g_qpc_mul = (uint64_t)((((unsigned __int128)10000000ull << 32) + (freq >> 1)) / freq);
+        }
+#endif
+        w64_log("[qpc] source=%s cntfrq=%llu scale=10000000",
+                g_qpc_mul ? "cntvct_el0" : "clock_gettime",
+                (unsigned long long)g_qpc_freq);
+        atomic_store_explicit(&g_qpc_ready, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_qpc_init_mu);
+}
 uint64_t w64_qpc(void)
 {
-#if defined(__aarch64__)
-    static uint64_t cnt0 = 0, mul = 0;
-    uint64_t cnt;
-    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
-    if (__builtin_expect(!mul, 0)) {
-        uint64_t freq = 0;
-        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq > 0) {
-            cnt0 = cnt;
-            mul = (uint64_t)((((unsigned __int128)10000000ull << 32) + (freq >> 1)) / freq);
-            return 36000000000ull;
-        }
+    if (__builtin_expect(!atomic_load_explicit(&g_qpc_ready, memory_order_acquire), 0))
+        qpc_init_once();
+    static __thread uint32_t t_pending;
+    if (__builtin_expect(++t_pending >= 8192, 0)) {
+        t_pending = 0;
+        uint64_t prev = atomic_fetch_add_explicit(&g_qpc_calls, 8192, memory_order_relaxed);
+        if ((prev >> 22) != ((prev + 8192) >> 22))
+            w64_log("[qpc] calls=%llu cntfrq=%llu scale=10000000",
+                    (unsigned long long)(prev + 8192),
+                    (unsigned long long)g_qpc_freq);
     }
-    if (__builtin_expect(mul != 0, 1)) {
-        uint64_t delta = cnt - cnt0;
-        return (uint64_t)(((unsigned __int128)delta * mul) >> 32) + 36000000000ull;
+#if defined(__aarch64__)
+    if (__builtin_expect(g_qpc_mul != 0, 1)) {
+        uint64_t cnt;
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+        return (uint64_t)(((unsigned __int128)(cnt - g_qpc_cnt0) * g_qpc_mul) >> 32)
+             + 36000000000ull;
     }
 #endif
-    static uint64_t t0;
-    uint64_t n = w64_now_ns();
-    if (!t0) t0 = n;
-    return (n - t0) / 100 + 36000000000ull;
+    return (w64_now_ns() - g_qpc_t0_ns) / 100 + 36000000000ull;
 }
 static void QueryPerformanceCounter_(CPU *c) { wr64(A(0), w64_qpc()); RET(1); }
 static void QueryPerformanceFrequency_(CPU *c) { wr64(A(0), 10000000ull); RET(1); }

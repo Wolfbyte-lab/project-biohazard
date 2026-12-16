@@ -92,6 +92,7 @@ static void peek(void)
 static void *memreport_thread(void *arg)
 {
     int secs = (int)(intptr_t)arg;
+    w64_thread_affinity_pref(0, "memreport");
     for (int t = 0;; t++) {
         sleep(1);
         quit_trigger();

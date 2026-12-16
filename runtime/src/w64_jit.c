@@ -443,6 +443,36 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         sched_yield();
         sc->r[0] = 1;
         break;
+    case W64_HLE_FAST_GET_TICK:
+        sc->r[0] = (uint32_t)(w64_now_ns() / 1000000ull);
+        break;
+    case W64_HLE_FAST_GET_TICK64:
+        sc->r[0] = w64_now_ns() / 1000000ull;
+        break;
+    case W64_HLE_FAST_QPF:
+        if (sc->r[1]) wr64(sc->r[1], 10000000ull);
+        sc->r[0] = 1;
+        break;
+    case W64_HLE_FAST_TLS_SET: {
+        uint32_t idx = (uint32_t)sc->r[1];
+        if (idx >= 1088u) { sc->r[0] = 0; break; }
+        uint64_t teb = (uint64_t)(uintptr_t)w64_teb;
+        if (idx < 64u) {
+            wr64(teb + TEB_TLS_SLOTS + 8ull * idx, sc->r[2]);
+        } else {
+            uint64_t ex = rd64(teb + TEB_TLS_EXP);
+            if (!ex) { ex = (uint64_t)(uintptr_t)calloc(1024, 8); wr64(teb + TEB_TLS_EXP, ex); }
+            wr64(ex + 8ull * (uint64_t)(idx - 64u), sc->r[2]);
+        }
+        sc->r[0] = 1;
+        break;
+    }
+    case W64_HLE_FAST_GET_LAST_ERROR:
+        sc->r[0] = w64_teb ? rd32((uint64_t)(uintptr_t)w64_teb + TEB_LAST_ERROR) : 0;
+        break;
+    case W64_HLE_FAST_SET_LAST_ERROR:
+        if (w64_teb) wr32((uint64_t)(uintptr_t)w64_teb + TEB_LAST_ERROR, (uint32_t)sc->r[1]);
+        break;
     default: return 0;
     }
     sc->r[4] += 8;

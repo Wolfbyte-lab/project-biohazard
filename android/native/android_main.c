@@ -160,6 +160,7 @@ void w64_shutdown(int code)
 static void *cache_save_thread(void *arg)
 {
     (void)arg;
+    w64_thread_affinity_pref(0, "cache-save");
     /* 0.4.5: first save at 60 s (boot compiles most pipelines early; killing the
      * app before the old 300 s tick lost them), then every 300 s.
      * 0.4.6: also feed the JIT precompile duty-cycle a phase signal
@@ -211,6 +212,7 @@ static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
+    w64_thread_affinity_pref(1, "game-main");
     boot_stage_set(2);
     w64_log("[boot] phase=load_start");
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }

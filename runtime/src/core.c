@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -172,6 +173,108 @@ uint64_t w64_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* Preferential (not hard-pin) placement, same cpu_capacity source the JIT
+ * precompile worker already uses to find the little cores. The mask is
+ * preferred-cluster + one escape core from the other cluster, intersected
+ * with the thread's current affinity: on the G99 (6xA55 + 2xA76) the game
+ * main / Present-submit thread gets {A76,A76,one A55} and background host
+ * threads get {A55x6,one A76}, so neither can be trapped on a saturated
+ * cluster and a ROM cpuset is never widened. Failure only logs. */
+static cpu_set_t g_aff_orig;
+static int g_aff_orig_set;
+static pthread_mutex_t g_aff_mu = PTHREAD_MUTEX_INITIALIZER;
+void w64_thread_affinity_reset(void)
+{
+    pthread_mutex_lock(&g_aff_mu);
+    if (g_aff_orig_set)
+        sched_setaffinity(0, sizeof g_aff_orig, &g_aff_orig);
+    pthread_mutex_unlock(&g_aff_mu);
+}
+void w64_thread_affinity_pref(int big_pref, const char *role)
+{
+    const char *e = getenv("HP_AFFINITY");
+    if (e && *e && atoi(e) == 0) {
+        w64_log("[affinity] role=%s pref=%s result=off(HP_AFFINITY=0)",
+                role, big_pref ? "big" : "little");
+        return;
+    }
+    long cap[64];
+    int ncap = 0;
+    long mn = -1, mx = -1;
+    for (int cpu = 0; cpu < 64; cpu++) {
+        char path[80];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        FILE *f = fopen(path, "r");
+        cap[cpu] = -1;
+        if (f) {
+            long v = -1;
+            if (fscanf(f, "%ld", &v) == 1 && v > 0) cap[cpu] = v;
+            fclose(f);
+        }
+        if (cap[cpu] > 0) {
+            ncap++;
+            if (mn < 0 || cap[cpu] < mn) mn = cap[cpu];
+            if (cap[cpu] > mx) mx = cap[cpu];
+        }
+    }
+    if (ncap < 2 || mn == mx) {
+        w64_log("[affinity] role=%s pref=%s result=none(%s)",
+                role, big_pref ? "big" : "little",
+                ncap < 2 ? "no_capacity_data" : "same_capacity");
+        return;
+    }
+    cpu_set_t allowed, want;
+    CPU_ZERO(&allowed);
+    CPU_ZERO(&want);
+    /* Capture the pre-placement mask once (game-main runs before any
+     * guest thread exists, so this is the unrestricted process mask);
+     * guest/callback thread entries restore it via _reset above. The
+     * "allowed" intersection below uses this original mask, not whatever
+     * restricted mask the calling thread may have inherited. */
+    pthread_mutex_lock(&g_aff_mu);
+    if (!g_aff_orig_set && sched_getaffinity(0, sizeof g_aff_orig, &g_aff_orig) == 0)
+        g_aff_orig_set = 1;
+    if (g_aff_orig_set) allowed = g_aff_orig;
+    pthread_mutex_unlock(&g_aff_mu);
+    if (!g_aff_orig_set) {
+        w64_log("[affinity] role=%s pref=%s result=failed(getaffinity errno=%d)",
+                role, big_pref ? "big" : "little", errno);
+        return;
+    }
+    long pref_cap = big_pref ? mx : mn;
+    int escape = -1;
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (cap[cpu] == pref_cap && CPU_ISSET(cpu, &allowed))
+            CPU_SET(cpu, &want);
+        /* Escape core: last allowed core of the other cluster for a big
+         * preference, first for a little preference (deterministic). */
+        if (cap[cpu] > 0 && cap[cpu] != pref_cap && CPU_ISSET(cpu, &allowed) &&
+            (escape < 0 || big_pref))
+            escape = cpu;
+    }
+    if (escape >= 0) CPU_SET(escape, &want);
+    uint64_t want_bits = 0, allowed_bits = 0;
+    for (int cpu = 0; cpu < 64; cpu++) {
+        if (CPU_ISSET(cpu, &want)) want_bits |= 1ull << cpu;
+        if (CPU_ISSET(cpu, &allowed)) allowed_bits |= 1ull << cpu;
+    }
+    if (!want_bits || want_bits == allowed_bits) {
+        w64_log("[affinity] role=%s pref=%s result=none(mask=%#llx already)",
+                role, big_pref ? "big" : "little",
+                (unsigned long long)allowed_bits);
+        return;
+    }
+    if (sched_setaffinity(0, sizeof want, &want) != 0) {
+        w64_log("[affinity] role=%s pref=%s mask=%#llx result=failed(errno=%d)",
+                role, big_pref ? "big" : "little",
+                (unsigned long long)want_bits, errno);
+        return;
+    }
+    w64_log("[affinity] role=%s pref=%s mask=%#llx (was %#llx) result=ok",
+            role, big_pref ? "big" : "little",
+            (unsigned long long)want_bits, (unsigned long long)allowed_bits);
+}
+
 /* ------------------------------------------------------------------ registry */
 #define REG_MAX 4096
 static const w64_export_t *g_reg[REG_MAX];
@@ -284,15 +387,20 @@ static uint8_t classify_hle_fast(const char *name)
         break;
     case 't':
         if (!strcmp(name, "tanf")) return W64_HLE_FAST_TANF;
+        if (!strcmp(name, "timeGetTime")) return W64_HLE_FAST_GET_TICK;
         break;
     case 'r':
         if (!strcmp(name, "rand")) return W64_HLE_FAST_RAND;
         break;
     case 'G':
         if (!strcmp(name, "GetCurrentThreadId")) return W64_HLE_FAST_GET_TID;
+        if (!strcmp(name, "GetTickCount")) return W64_HLE_FAST_GET_TICK;
+        if (!strcmp(name, "GetTickCount64")) return W64_HLE_FAST_GET_TICK64;
+        if (!strcmp(name, "GetLastError")) return W64_HLE_FAST_GET_LAST_ERROR;
         break;
     case 'Q':
         if (!strcmp(name, "QueryPerformanceCounter")) return W64_HLE_FAST_QPC;
+        if (!strcmp(name, "QueryPerformanceFrequency")) return W64_HLE_FAST_QPF;
         break;
     case 'E':
         if (!strcmp(name, "EnterCriticalSection")) return W64_HLE_FAST_ENTER_CS;
@@ -310,9 +418,11 @@ static uint8_t classify_hle_fast(const char *name)
         break;
     case 'S':
         if (!strcmp(name, "SwitchToThread")) return W64_HLE_FAST_YIELD;
+        if (!strcmp(name, "SetLastError")) return W64_HLE_FAST_SET_LAST_ERROR;
         break;
     case 'T':
         if (!strcmp(name, "TlsGetValue")) return W64_HLE_FAST_TLS_GET;
+        if (!strcmp(name, "TlsSetValue")) return W64_HLE_FAST_TLS_SET;
         break;
     case 'W':
         if (!strcmp(name, "WakeConditionVariable"))    return W64_HLE_FAST_WAKE_CV;
@@ -898,13 +1008,26 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     long c2 = read_sysfs_long("/sys/devices/system/cpu/cpu2/cpufreq/scaling_cur_freq");
     long c7 = read_sysfs_long("/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq");
     long tz = read_sysfs_long("/sys/class/thermal/thermal_zone0/temp");
-    char extra[160] = "";
+    /* Spin contention (k32_sync.c): acquired-in-spin / fell-to-futex per
+     * lock family, cumulative. A high futex share means spins are not
+     * covering the hold time; a high spin share at high temp means the
+     * opposite. Read next to cpu_mhz/temp below. */
+    extern void w64_spin_stats(uint64_t out[6]);
+    uint64_t spin_st[6] = { 0 };
+    w64_spin_stats(spin_st);
+    char extra[320] = "";
     size_t pos = 0;
+    pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                            " | spin cs=%llu/%llu srw=%llu/%llu ev=%llu/%llu",
+                            (unsigned long long)spin_st[0], (unsigned long long)spin_st[1],
+                            (unsigned long long)spin_st[2], (unsigned long long)spin_st[3],
+                            (unsigned long long)spin_st[4], (unsigned long long)spin_st[5]);
     if (c0 > 0 || c2 > 0 || c7 > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | cpu_mhz=%ld/%ld/%ld",
                                 c0 > 0 ? c0 / 1000 : -1, c2 > 0 ? c2 / 1000 : -1, c7 > 0 ? c7 / 1000 : -1);
     if (tz > 0)
-        snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
+        pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
+    (void)pos;
     w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,
@@ -918,6 +1041,7 @@ static void *profiler(void *arg)
      * host imports (excluding idle waits), per-thread active %, main-thread top 15,
      * process/JIT/COM/CPU/thermal snapshot ([sys]), and sleeping-thread stall dump ([prof-wait]). */
     (void)arg;
+    w64_thread_affinity_pref(0, "profiler");
     uint64_t last = w64_now_ns(), total = 0, active = 0, main_act = 0;
     uint64_t thr_act[256] = { 0 }, thr_tot[256] = { 0 };
     uint64_t prev_jit = 0;

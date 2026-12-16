@@ -113,6 +113,12 @@ enum {
     W64_HLE_FAST_WCSLEN,
     W64_HLE_FAST_WCSCPY_S,
     W64_HLE_FAST_YIELD,
+    W64_HLE_FAST_GET_TICK,      /* GetTickCount / timeGetTime */
+    W64_HLE_FAST_GET_TICK64,    /* GetTickCount64 */
+    W64_HLE_FAST_QPF,           /* QueryPerformanceFrequency */
+    W64_HLE_FAST_TLS_SET,       /* TlsSetValue */
+    W64_HLE_FAST_GET_LAST_ERROR,
+    W64_HLE_FAST_SET_LAST_ERROR,
 };
 extern uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 void w64_reset_prof_slot(void);
@@ -195,6 +201,21 @@ uint32_t w64_get_last_error(void);
 
 /* time */
 uint64_t w64_now_ns(void);
+
+/* Preferential CPU placement for host-owned threads (core.c): big_pref=1
+ * prefers the highest-capacity cores (A76 on Helio G99), big_pref=0 the
+ * lowest (A55). Never a hard pin: the mask always keeps one escape core
+ * from the other cluster and is intersected with the affinity the process
+ * already has, so a cpuset restriction is never widened and a busy cluster
+ * can still spill. Best-effort: any failure is logged and execution
+ * continues unpinned. Kill-switch HP_AFFINITY=0. Guest threads are NOT
+ * placed by this (their parallelism is the game's job system). */
+void w64_thread_affinity_pref(int big_pref, const char *role);
+/* Restore the affinity captured before the first pref call. Affinity is
+ * inherited by pthread_create, so every guest/callback thread entry calls
+ * this first: placing game-main/present must not trap the game's job
+ * workers (children of those threads) on the preferred mask. */
+void w64_thread_affinity_reset(void);
 
 /* the TEB of the calling thread */
 extern __thread uint8_t *w64_teb;

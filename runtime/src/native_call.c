@@ -439,9 +439,16 @@ void w64_native_call(CPU *c, uint64_t fn)
         break;
     }
     case NK_PRESENT:
-    case NK_PRESENT1:
+    case NK_PRESENT1: {
+        /* The thread that presents is the render/submit thread (the same
+         * tid the ADPF hint session is keyed to): prefer the big cores
+         * for it, once per thread. DXVK's internal compiler/submit
+         * threads live inside the plugin and are not placed from here. */
+        static __thread int aff_done;
+        if (!aff_done) { aff_done = 1; w64_thread_affinity_pref(1, "present-submit"); }
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
+    }
     case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
                 rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),

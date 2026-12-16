@@ -19,7 +19,7 @@ Clean-room on-device static/lazy recompilation of **RE Engine (2019)** (PC Steam
 - Native Android `.so` only: `ANDROID_SDK=/sdk W64_LAZY_JIT=1 sh tools/build_android_so.sh`
 
 ## Android Localization
-- Every launcher, importer, progress, and error string must be localized in both `android/app/src/main/res/values/strings.xml` (English default) and `android/app/src/main/res/values-de/strings.xml` (German).
+- Every launcher, importer, progress, and error string must be localized in all five locales: `values/strings.xml` (English default), `values-de/` (German), `values-pt-rBR/` (Brazilian Portuguese), `values-zh-rCN/` (Simplified Chinese) and `values-es/` (Spanish), with identical keys and format specifiers. The in-app language selector (Auto/Português/中文/English/Español/Deutsch, `AppLocale.java`) overrides the system locale.
 
 ## Mali-G57 / Android NDK rules (fixed, this fork)
 
@@ -43,8 +43,8 @@ These rules are fixed for every AI/agent working on this fork; do not relitigate
   a matching signature preserves the user's config. Mali/low-RAM defaults (0.4.7): Interlaced,
   `ImageQualityRate=0.7`, AO/SSSS/Bloom/LensFlare off, VRAM default 2048 MB. Explicit launcher
   choices always win over defaults. Never invent INI keys without proof they exist in the game.
-- **Localization**: every new launcher string in English (`values/strings.xml`) **and** German
-  (`values-de/strings.xml`).
+- **Localization**: every new launcher string in all five locales (English `values/`, German
+  `values-de/`, pt-BR `values-pt-rBR/`, zh-CN `values-zh-rCN/`, Spanish `values-es/`).
 - **Versioning**: bump `versionName`/`versionCode` (`android/app/build.gradle.kts`) on **every**
   build, unique each time, so builds are distinguishable on the phone.
 - **Uploads**: announce every push/upload with the exact version and the direct Actions/artifact

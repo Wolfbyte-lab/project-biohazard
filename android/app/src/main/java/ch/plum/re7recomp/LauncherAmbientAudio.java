@@ -39,9 +39,10 @@ import java.io.OutputStream;
  * wind, and vice versa; if both fail, focus is handed back
  * instead of ducking other audio for silence.
  *
- * Launcher starts it on resume with the settings panel closed,
- * stops it when the panel opens, on pause, and before the game
- * launches; release() on destroy frees players and focus.
+ * Launcher starts it on resume and keeps it playing across the
+ * hero screen and the settings sheet; it stops on pause and
+ * before the game launches; release() on destroy frees players
+ * and focus.
  * No new permission needed. Every failure is silent: ambient
  * audio must never break the launcher.
  */

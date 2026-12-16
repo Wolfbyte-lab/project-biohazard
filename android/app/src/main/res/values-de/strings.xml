@@ -85,6 +85,7 @@
     <string name="vram_4g">4 GB</string>
     <string name="vram_6g">6 GB</string>
     <string name="setting_rumble">Vibration: %1$s</string>
+    <string name="setting_language">Sprache: %1$s</string>
     <string name="rumble_both">Pad + Handy</string>
     <string name="rumble_pad">Nur Gamepad</string>
     <string name="rumble_phone">Nur Handy</string>

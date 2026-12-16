@@ -55,6 +55,7 @@
 extern char w64_gamedir[1024];
 extern char w64_userdir[1024];
 void w64_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void w64_thread_affinity_pref(int big_pref, const char *role);
 
 #define PF_PATH_MAX 1400
 #define PF_MAX_FILES 512
@@ -277,6 +278,7 @@ static void *pf_thread(void *arg)
     pf_job_t *job = arg;
     /* Yield storage/CPU to the boot path; hints are best-effort. */
     setpriority(PRIO_PROCESS, 0, 10);
+    w64_thread_affinity_pref(0, "prefetch");
     uint64_t t0 = pf_now_ms();
     w64_log("[prefetch] start cache_budget=%llu MiB pak_budget=%llu MiB",
             (unsigned long long)(job->cache_budget >> 20),

@@ -156,12 +156,20 @@ static void *xa_mixer_thread(void *arg)
     if (dev_frames < 256) dev_frames = 256;
     const int N = 256;          /* 5.33 ms — exact divisor of 512/1024/2048 */
     /* Keep 4x device pull size (~120 ms) queued so back-to-back AAudio/SDL3 device pulls
-     * and heavy new-area JIT compilation bursts never drain g_astream below dev_frames. */
-    int target_q = dev_frames * 4;
-    if (target_q < 5120) target_q = 5120;
+     * and heavy new-area JIT compilation bursts never drain g_astream below dev_frames.
+     * HP_AUDIO_Q_MULT (2..6, default 4 = unchanged) scales the queued target
+     * for A/B on device without a rebuild: lower = less latency (cutscene
+     * lip-sync), higher = more underrun headroom. The 5120-frame floor
+     * scales with it (1280*mult) so the knob works in both directions;
+     * period N and the sink device frames are deliberately untouched. */
+    int q_mult = 4;
+    { const char *e = getenv("HP_AUDIO_Q_MULT");
+      if (e && *e) { q_mult = atoi(e); if (q_mult < 2) q_mult = 2; if (q_mult > 6) q_mult = 6; } }
+    int target_q = dev_frames * q_mult;
+    if (target_q < 1280 * q_mult) target_q = 1280 * q_mult;
     const int LOW_Q = dev_frames * 2;
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d)",
-            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q);
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d)",
+            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult);
     float mix[256 * 2];
     float peak = 0.0f;
     unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0, stat_qlow = 0;
@@ -414,9 +422,9 @@ static void *xa_mixer_thread(void *arg)
         clock_gettime(CLOCK_MONOTONIC, &now);
         double dt = (double)(now.tv_sec - last_log.tv_sec) + (double)(now.tv_nsec - last_log.tv_nsec) * 1e-9;
         if (dt >= 10.0) {
-            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d qlow %lu underruns %lu",
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu",
                     dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
-                    stat_cbs, stat_q_min, stat_q_max, stat_qlow, stat_underruns);
+                    stat_cbs, stat_q_min, stat_q_max, target_q, stat_qlow, stat_waits, stat_underruns);
             last_log = now;
             peak = 0.0f;
             stat_frames = stat_cbs = stat_waits = stat_underruns = stat_qlow = 0;

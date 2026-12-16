@@ -42,6 +42,10 @@ import java.io.InputStream;
  * Cranelift ARM64 JIT, WASAPI audio sink, libadrenotools Vulkan loader, and Direct3D 11 via DXVK Native.
  */
 public class Re7Activity extends SDLActivity {
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(AppLocale.wrap(base));
+    }
+
     private PadView padView;
     private long lastBackMs = 0;
     private long lastBackHandledMs = 0;

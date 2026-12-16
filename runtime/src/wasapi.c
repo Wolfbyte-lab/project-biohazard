@@ -352,17 +352,27 @@ static void *pump_thread(void *arg)
 {
     client_t *cl = arg;
     int have_sink = w64_audio_sink_open(RATE, CH) == 0;
-    w64_log("[wasapi] output %s", have_sink ? "to the platform sink" : "discarded (no sink)");
+    /* Same HP_AUDIO_Q_MULT knob as the XAudio2 mixer (2..6, default 4 =
+     * unchanged queue cap below). Period stays 10 ms either way: changing
+     * the period would change the event cadence the client refills on. */
+    int q_mult = 4;
+    { const char *e = getenv("HP_AUDIO_Q_MULT");
+      if (e && *e) { q_mult = atoi(e); if (q_mult < 2) q_mult = 2; if (q_mult > 6) q_mult = 6; } }
+    w64_log("[wasapi] output %s q_mult %d period %u frames",
+            have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames);
     float *out = malloc(sizeof(float) * CH * cl->period_frames);
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         next.tv_nsec += 10000000;
         if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
-        /* Adaptive queue cap: at least 4 periods (40 ms) and 3x device callback burst */
+        /* Adaptive queue cap: at least q_mult periods and (q_mult-1)x the
+         * device callback burst (default q_mult=4: 4 periods / 3x burst,
+         * exactly the previous cap). */
         int dev_f = w64_audio_sink_dev_frames();
-        int q_cap = (int)(cl->period_frames * 4);
-        if (dev_f * 3 > q_cap) q_cap = dev_f * 3;
-        if (have_sink && w64_audio_sink_queued() > q_cap) {
+        int q_cap = (int)(cl->period_frames * (uint32_t)q_mult);
+        if (dev_f * (q_mult - 1) > q_cap) q_cap = dev_f * (q_mult - 1);
+        int queued_now = have_sink ? w64_audio_sink_queued() : 0;
+        if (have_sink && queued_now > q_cap) {
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
             continue;
         }
@@ -388,11 +398,19 @@ static void *pump_thread(void *arg)
         /* level meter for the log: peak and underruns over ~10 s (is FMOD producing sound?) */
         {
             static float peak; static unsigned blocks, starved;
+            static unsigned long short_frames;
+            static int q_min = 1 << 30, q_max = 0;
             for (uint32_t i = 0; i < 2 * n; i++) { float a = out[i] < 0 ? -out[i] : out[i]; if (a > peak) peak = a; }
-            if (cl->started && take < n) starved++;
+            if (cl->started && take < n) { starved++; short_frames += n - take; }
+            if (have_sink && cl->started) {
+                if (queued_now < q_min) q_min = queued_now;
+                if (queued_now > q_max) q_max = queued_now;
+            }
             if (++blocks >= 1000) {
-                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short, volume %.2f", peak, starved, blocks, cl->volume);
-                peak = 0; blocks = starved = 0;
+                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short (%lu frames), q %d..%d cap %d, volume %.2f",
+                        peak, starved, blocks, short_frames,
+                        q_min == (1 << 30) ? 0 : q_min, q_max, q_cap, cl->volume);
+                peak = 0; blocks = starved = 0; short_frames = 0; q_min = 1 << 30; q_max = 0;
             }
         }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);

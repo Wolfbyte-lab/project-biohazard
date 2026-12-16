@@ -85,6 +85,7 @@
     <string name="vram_4g">4 GB</string>
     <string name="vram_6g">6 GB</string>
     <string name="setting_rumble">Rumble: %1$s</string>
+    <string name="setting_language">Language: %1$s</string>
     <string name="rumble_both">Pad + Phone</string>
     <string name="rumble_pad">Gamepad Only</string>
     <string name="rumble_phone">Phone Only</string>

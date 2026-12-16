@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -65,6 +66,10 @@ import java.util.zip.ZipInputStream;
  * (Auto / Bundled Turnip / System / Custom .zip/.so), saves, presets, and launches the game.
  */
 public class Launcher extends Activity {
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(AppLocale.wrap(base));
+    }
+
     private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6;
     private static final String CACHE_ZIP_NAME = "re7_mali_cache.zip";
     // Owner-uploaded ready-made Mali cache (283 MB ZIP) on Google Drive.
@@ -121,7 +126,7 @@ public class Launcher extends Activity {
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
-    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
+    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button heroProfileBtn, heroCacheBtn, heroSettingsBtn, heroExportBtn;
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private View advancedPanel;
@@ -405,6 +410,11 @@ public class Launcher extends Activity {
         else if (rumble == 2) rStr = R.string.rumble_phone;
         else if (rumble == 0) rStr = R.string.rumble_off;
         rumbleBtn.setText(getString(R.string.setting_rumble, getString(rStr)));
+
+        if (languageBtn != null) {
+            languageBtn.setText(getString(R.string.setting_language,
+                    AppLocale.labelFor(AppLocale.current(this))));
+        }
         restyleSettingRows();
         updateHero(p);
     }
@@ -2589,10 +2599,22 @@ public class Launcher extends Activity {
             p.edit().putInt(PREF_RUMBLE, next).apply();
             updateSettingButtons();
         });
+        languageBtn = new Button(this);
+        languageBtn.setOnClickListener(v -> {
+            // Manual language: persist, then recreate so every
+            // string (hero, settings, dialogs) re-resolves in the
+            // new locale via attachBaseContext. The settings sheet
+            // state is saved/restored across the recreate below.
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(AppLocale.PREF_LANGUAGE, AppLocale.next(this))
+                    .apply();
+            recreate();
+        });
         settingsRow7.addView(dxvkBtn, wp);
         settingsRow7.addView(asyncBtn, wp);
         settingsRow7.addView(vramBtn, wp);
         settingsRow7.addView(rumbleBtn, wp);
+        settingsRow7.addView(languageBtn, wp);
         col.addView(settingsRow7);
 
         updateSettingButtons();
@@ -3117,6 +3139,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[2], removeDrvBtn);
         addSettingRow(pages[2], touchBtn);
         addSettingRow(pages[2], rumbleBtn);
+        addSettingRow(pages[2], languageBtn);
         // Data & cache
         addSettingRow(pages[3], importBtn);
         addSettingRow(pages[3], packBtn);
@@ -3185,6 +3208,13 @@ public class Launcher extends Activity {
         advancedPanel = panel;
         root.addView(panel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Language change recreates the activity; reopen the
+        // settings sheet on the same tab so the tap feels like a
+        // live switch instead of kicking the user to the hero.
+        if (b != null && b.getBoolean(STATE_PANEL_OPEN, false)) {
+            selectSettingsTab(b.getInt(STATE_SETTINGS_TAB, 0));
+            advancedPanel.setVisibility(View.VISIBLE);
+        }
 
         setContentView(root);
         updateSettingButtons();
@@ -3276,6 +3306,15 @@ public class Launcher extends Activity {
         handleBack();
     }
 
+    private static final String STATE_PANEL_OPEN = "state_panel_open";
+    private static final String STATE_SETTINGS_TAB = "state_settings_tab";
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_PANEL_OPEN, isPanelOpen());
+        outState.putInt(STATE_SETTINGS_TAB, selectedSettingsTab);
+    }
+
     @Override protected void onDestroy() {
         if (videoBackground != null) {
             videoBackground.release();
@@ -3310,9 +3349,10 @@ public class Launcher extends Activity {
     }
 
     /** Shows/hides the settings panel and pauses the backdrop
-     *  video, photo animation and ambient audio while it is
-     *  covered (no point burning Mali cycles on what nobody
-     *  can see or hear). */
+     *  video and photo animation while it is covered (no point
+     *  burning Mali cycles on what nobody can see). Ambient
+     *  music keeps playing in the settings sheet too -- it only
+     *  stops on pause and before the game launches. */
     private void setAdvancedPanelVisible(boolean visible) {
         if (advancedPanel != null) {
             advancedPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
@@ -3322,10 +3362,9 @@ public class Launcher extends Activity {
                     && !launchingGame);
         }
         updateHeroAnimation();
-        // Ambient piano/wind only on the hero screen itself.
-        if (visible) {
-            if (ambientAudio != null) ambientAudio.stop();
-        } else if (launcherResumed && !launchingGame) {
+        // Ambient piano/wind is continuous across hero and
+        // settings; opening/closing the sheet never stops it.
+        if (launcherResumed && !launchingGame) {
             startAmbientAudio();
         }
     }
@@ -3362,7 +3401,7 @@ public class Launcher extends Activity {
             videoBackground.setWanted(!panelOpen && !launchBlip);
         }
         updateHeroAnimation();
-        if (!panelOpen && !launchBlip) startAmbientAudio();
+        if (!launchBlip) startAmbientAudio(); // continuous: hero + settings
         maybeAutoImportEmbeddedCache();
         updateJitCacheButton();
         updateSettingButtons();

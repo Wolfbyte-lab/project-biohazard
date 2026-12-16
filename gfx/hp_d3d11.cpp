@@ -678,8 +678,15 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
-static std::atomic<uint32_t> g_st_gp_n{0}, g_st_cp_n{0}, g_st_sp_n{0};
-static std::atomic<uint64_t> g_st_gp_us{0}, g_st_cp_us{0}, g_st_sp_us{0};
+/* alignas(64): pipeline-compile/suspend threads add to these while the
+ * Present thread exchanges them every frame; one counter per cache line
+ * keeps those writers from false-sharing with each other / the reader. */
+alignas(64) static std::atomic<uint32_t> g_st_gp_n{0};
+alignas(64) static std::atomic<uint32_t> g_st_cp_n{0};
+alignas(64) static std::atomic<uint32_t> g_st_sp_n{0};
+alignas(64) static std::atomic<uint64_t> g_st_gp_us{0};
+alignas(64) static std::atomic<uint64_t> g_st_cp_us{0};
+alignas(64) static std::atomic<uint64_t> g_st_sp_us{0};
 static int stutter_on() {
     static int on = -1;
     /* Default ON (0.4.13): the house-entry collapse (300 presents in 71 s,
