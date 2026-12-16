@@ -9,9 +9,12 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FF_VER=7.1.1
-TP=$ROOT/third_party
+# third_party is a symlink in this tree (to the maintainer's local scratch dir), so the build
+# output goes under build/ instead and never touches it.
+TP=$ROOT/build/ffmpeg-deps
 OUT=$TP/ffmpeg-android
 DL=$TP/dl
+rm -rf "$TP" 2>/dev/null || true
 mkdir -p "$DL" "$TP"
 
 if [ -f "$OUT/lib/libavcodec.a" ] && [ -f "$OUT/include/libavcodec/avcodec.h" ]; then
