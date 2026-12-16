@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "mf_sw.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <math.h>
@@ -565,6 +566,7 @@ typedef struct {
     int eos_logged;
     uint64_t guest_istream;
     mf_vid_t *vid;
+    void *swvid; /* mf_sw_video*: software ASF/WMV decoder when FFmpeg is built in */
     mf_frame_buf_t *fbuf;
     uint64_t sample_time_100ns;
     uint64_t sample_dur_100ns;
@@ -1226,6 +1228,50 @@ static void mf_sr_ReadSample_(CPU *c)
     int req_audio = (stream == 1u || stream == 0xFFFFFFFDu);
     int req_any = (stream == 0xFFFFFFFEu);
 
+    if (sr && sr->swvid && !req_audio) {
+        uint8_t *sw_data = NULL; size_t sw_len = 0; uint64_t sw_ts = 0;
+        int dr = mf_sw_video_next((mf_sw_video *)sr->swvid, &sw_data, &sw_len, &sw_ts);
+        if (dr == 1 && sw_data && sw_len) {
+            mf_frame_buf_t *fb = (mf_frame_buf_t *)malloc(sizeof(*fb) + sw_len);
+            if (fb) {
+                fb->refs = 1; fb->len = (uint32_t)sw_len;
+                memcpy(fb->data, sw_data, sw_len);
+            }
+            free(sw_data);
+            if (fb) {
+                if (!sr->first_logged) {
+                    sr->first_logged = 1;
+                    w64_log("[mf-sw] reader %p delivering first software video frame (%ux%u NV12, ts=%.3fs)",
+                            (void *)sr, mf_sw_video_width((mf_sw_video *)sr->swvid),
+                            mf_sw_video_height((mf_sw_video *)sr->swvid), (double)sw_ts / 1e7);
+                }
+                sr->frame_idx++;
+                sr->total_delivered++;
+                mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
+                samp->is_audio = 0;
+                samp->fbuf = fb;
+                samp->sample_time_100ns = sw_ts;
+                samp->sample_dur_100ns = (mf_sw_video_fps_num((mf_sw_video *)sr->swvid) > 0)
+                    ? (10000000ull * mf_sw_video_fps_den((mf_sw_video *)sr->swvid) / mf_sw_video_fps_num((mf_sw_video *)sr->swvid))
+                    : 333333ull;
+                if (pActual) wr32(pActual, 0u);
+                if (pFlags) wr32(pFlags, 0u);
+                if (pTs) wr64(pTs, sw_ts);
+                if (pSample) wr64(pSample, (uint64_t)(uintptr_t)samp);
+                RET(0);
+            }
+        }
+        if (!sr->eos_logged) {
+            sr->eos_logged = 1;
+            w64_log("[mf-sw] reader %p reached EOS (rc=%d)", (void *)sr, dr);
+        }
+        if (pActual) wr32(pActual, 0u);
+        if (pFlags) wr32(pFlags, 0x00000002u);
+        if (pTs) wr64(pTs, 0);
+        if (pSample) wr64(pSample, 0);
+        RET(0);
+    }
+
 #ifdef __ANDROID__
     if (sr && sr->vid && !req_audio) {
         mf_frame_buf_t *fb = NULL;
@@ -1585,13 +1631,10 @@ static void mf_CreateSourceReader_(CPU *c)
                                  * in this path (decoded=0 in every attempt). Skip buffering
                                  * the whole 61-119 MiB video; keep reading/discarding
                                  * only until the 64 KiB override hash is complete. */
+                                /* hp: still buffer the file - the software decoder needs the bytes.
+                                 * skipped_asf now only records that the container is ASF/WMV. */
                                 skipped_asf = 1;
-                                total = 0;
                             }
-                        }
-                        if (skipped_asf) {
-                            if (hashed >= 65536 || hr == 1 /* S_FALSE */) break;
-                            continue; /* discard, never write to the tmp fd */
                         }
                         uint32_t off = 0;
                         while (off < got) {
@@ -1615,8 +1658,20 @@ static void mf_CreateSourceReader_(CPU *c)
                             isprint(hdr[6]) ? hdr[6] : '.', isprint(hdr[7]) ? hdr[7] : '.');
                     if (hdr_filled >= 8 && memcmp(hdr + 4, "ftyp", 4) == 0)
                         w64_log("[mf-codec] reader %p: MP4 ftyp signature, direct AMediaCodec", (void *)sr);
-                    sr->vid = mf_vid_open_fd(fd, total, sr);
-                    if (!sr->vid) close(fd);
+                    if (skipped_asf && mf_sw_available()) {
+                        sr->swvid = (void *)mf_sw_video_open(fd, total);
+                        if (sr->swvid)
+                            w64_log("[mf-sw] reader %p: software decoder %s opened %ux%u, %u frames",
+                                    (void *)sr, mf_sw_version(), mf_sw_video_width((mf_sw_video *)sr->swvid),
+                                    mf_sw_video_height((mf_sw_video *)sr->swvid),
+                                    mf_sw_video_frames((mf_sw_video *)sr->swvid));
+                        else
+                            w64_log("[mf-sw] reader %p: software decoder could not open, falling back to the skip", (void *)sr);
+                    }
+                    if (!sr->swvid) {
+                        sr->vid = mf_vid_open_fd(fd, total, sr);
+                        if (!sr->vid) close(fd);
+                    }
                 } else if (skipped_asf) {
                     close(fd);
                     if (hashed > 0) sr->vid = mf_try_mp4_override(first_hash, stream_size, sr);
