@@ -327,9 +327,10 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
      * texture upload all cost a quarter at half the size. Whole factors only, so the aspect
      * ratio is exact and nothing is distorted. */
     {
-        /* this tree has no w64_user32_screen; 540 keeps the delivery at half height, which is
-         * what the launcher renders at here. */
-        uint32_t want_h = 540u;
+        /* Deliver at the stream's own size until the reader's media type is wired to a smaller
+         * one: their sample consumer sizes the texture from the media type, so a downscaled frame
+         * against a full-size type shows a quarter of the picture. Correct image first. */
+        uint32_t want_h = v->h;
         v->scale = 1u;
         while (v->scale < 4u && (v->h / (v->scale * 2u)) >= want_h) v->scale *= 2u;
     }
