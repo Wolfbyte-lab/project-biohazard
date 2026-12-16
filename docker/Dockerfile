@@ -1,6 +1,9 @@
 # Standalone build environment for Project Nemesis (RE Engine 2019) (Clean-Room Cranelift ARM64 Lazy JIT).
 #   ./build.sh --lazy
-FROM debian:bookworm
+# Base image comes from Google's public Docker Hub mirror, not Docker Hub directly: pulls of
+# docker.io/library/debian from this runner fail with 401 on the oauth token (rate limit /
+# stale credential), which breaks the build before anything compiles.
+FROM mirror.gcr.io/library/debian:bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       clang lld cmake ninja-build make gdb git curl ca-certificates unzip xz-utils file binutils \
