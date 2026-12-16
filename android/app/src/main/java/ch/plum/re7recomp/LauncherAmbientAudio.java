@@ -16,91 +16,139 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * Light ambient sound for the launcher only: soft wind and leaf
- * rustle, generated procedurally offline (filtered noise with
- * slow gust modulation, 24 s seamless loop, no click at the
- * wrap) and stored as assets/ambient_wind.ogg.b64 — OGG as
- * base64 text so it survives text-only push tooling, like the
- * hero photo. Decoded once into the cache dir for MediaPlayer.
+ * Light ambient sound for the launcher only, two looping layers
+ * under one audio-focus request and one shared fade:
  *
- * Rules: low fixed player volume under the system media volume
- * (never touches stream volume; a muted phone stays silent),
- * audio focus requested as transient-may-duck so other audio
- * is ducked, not killed — and if focus is refused, no sound.
+ *  - Piano (lead): an ORIGINAL somber classical-style piece
+ *    composed and synthesized for this launcher (slow D-minor
+ *    progression, sparse melody, hall reverb, 32 s seamless
+ *    loop) — deliberately not a copy of any existing game track.
+ *    Stored as assets/launcher_piano.ogg.b64. If the owner later
+ *    supplies his own music file, swap that one asset (and bump
+ *    the track's cache name below); nothing else changes.
+ *  - Wind/leaves (bed): the previous procedurally generated
+ *    filtered-noise loop (24 s), now mixed far under the piano.
+ *
+ * Volumes are fixed player volumes under the system media
+ * volume (never touches stream volume; a muted phone stays
+ * silent): piano 0.22 + wind 0.08 keeps the combined loudness
+ * at about the old wind-only level instead of stacking on top.
+ * Audio focus is transient-may-duck so other audio is ducked,
+ * not killed — and if focus is refused, no sound. Each layer
+ * fails independently: a broken piano asset still leaves the
+ * wind, and vice versa; if both fail, focus is handed back
+ * instead of ducking other audio for silence.
+ *
  * Launcher starts it on resume with the settings panel closed,
  * stops it when the panel opens, on pause, and before the game
- * launches; release() on destroy frees player and focus.
+ * launches; release() on destroy frees players and focus.
  * No new permission needed. Every failure is silent: ambient
  * audio must never break the launcher.
  */
 final class LauncherAmbientAudio {
-    private static final String ASSET = "ambient_wind.ogg.b64";
-    private static final String CACHE_NAME = "ambient_wind_v1.ogg";
-    private static final float TARGET_VOLUME = 0.30f;
     private static final int FADE_STEPS = 15;
     private static final long FADE_STEP_MS = 100L; // ~1.5 s fade-in
 
+    /** One looping layer: base64 OGG asset decoded to cache. */
+    private static final class Track {
+        final String asset;
+        final String cacheName;
+        final float targetVolume;
+        MediaPlayer player;
+
+        Track(String asset, String cacheName, float targetVolume) {
+            this.asset = asset;
+            this.cacheName = cacheName;
+            this.targetVolume = targetVolume;
+        }
+    }
+
     private final Context context;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private MediaPlayer player;
+    // To replace the music with the owner's own file later:
+    // swap launcher_piano.ogg.b64 and bump launcher_piano_v1.
+    private final Track piano = new Track(
+            "launcher_piano.ogg.b64", "launcher_piano_v1.ogg", 0.22f);
+    private final Track wind = new Track(
+            "ambient_wind.ogg.b64", "ambient_wind_v1.ogg", 0.08f);
+    private final Track[] tracks = {piano, wind};
+
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean wanted;
     private boolean focusHeld;
-    private float volume;
+    private float fadeFraction;
     private Runnable fadeStep;
 
     LauncherAmbientAudio(Context context) {
         this.context = context.getApplicationContext();
     }
 
-    /** Start (or resume) the loop with a gentle fade-in. */
+    /** Start (or resume) both loops with a gentle fade-in. */
     void start() {
         wanted = true;
         try {
             if (!requestFocus()) return; // someone else owns audio
-            if (player == null && !createPlayer()) {
-                // Decode/prepare failed: never keep focus (and keep
+            boolean anyPlaying = false;
+            boolean anyStarted = false;
+            for (Track track : tracks) {
+                if (track.player != null && track.player.isPlaying()) {
+                    anyPlaying = true;
+                }
+            }
+            if (!anyPlaying) fadeFraction = 0f;
+            for (Track track : tracks) {
+                if (startTrack(track)) anyStarted = true;
+            }
+            if (!anyStarted) {
+                // Both layers failed: never keep focus (and keep
                 // ducking other audio) for silence. Next start()
                 // retries from scratch.
                 abandonFocus();
                 return;
             }
-            if (!player.isPlaying()) {
-                volume = 0f;
-                player.setVolume(0f, 0f);
-                player.start();
-                fadeIn();
-            }
+            applyVolumes();
+            if (fadeFraction < 1f) fadeIn();
         } catch (Exception ignored) {
-            releasePlayer();
+            releasePlayers();
             abandonFocus();
         }
     }
 
+    private boolean startTrack(Track track) {
+        try {
+            if (track.player == null && !createPlayer(track)) return false;
+            if (!track.player.isPlaying()) track.player.start();
+            return true;
+        } catch (Exception e) {
+            releasePlayer(track);
+            return false;
+        }
+    }
+
     /**
-     * Create and prepare the player. A corrupt/truncated cached
-     * OGG would fail prepare() on every start forever, so on
-     * failure the cache file is deleted and the asset re-decoded
-     * for one retry; a fresh decode failing too gives up (the
-     * caller then abandons focus).
+     * Create and prepare one layer's player. A corrupt/truncated
+     * cached OGG would fail prepare() on every start forever, so
+     * on failure the cache file is deleted and the asset
+     * re-decoded for one retry.
      */
-    private boolean createPlayer() {
+    private boolean createPlayer(Track track) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            File file = decodeAsset();
+            File file = decodeAsset(track);
             if (file == null) return false;
             try {
-                player = new MediaPlayer();
-                player.setAudioAttributes(new AudioAttributes.Builder()
+                track.player = new MediaPlayer();
+                track.player.setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build());
-                player.setDataSource(file.getAbsolutePath());
-                player.setLooping(true);
-                player.prepare();
+                track.player.setDataSource(file.getAbsolutePath());
+                track.player.setLooping(true);
+                track.player.prepare();
                 return true;
             } catch (Exception e) {
-                releasePlayer();
+                releasePlayer(track);
+                //noinspection ResultOfMethodCallIgnored
                 file.delete(); // force re-decode on the retry
             }
         }
@@ -111,28 +159,44 @@ final class LauncherAmbientAudio {
     void stop() {
         wanted = false;
         cancelFade();
-        try {
-            if (player != null && player.isPlaying()) player.pause();
-        } catch (Exception ignored) { }
+        pausePlayers();
         abandonFocus();
     }
 
     /** Full teardown for onDestroy. */
     void release() {
         stop();
-        releasePlayer();
+        releasePlayers();
+    }
+
+    private void pausePlayers() {
+        for (Track track : tracks) {
+            try {
+                if (track.player != null && track.player.isPlaying()) {
+                    track.player.pause();
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void applyVolumes() {
+        for (Track track : tracks) {
+            if (track.player == null) continue;
+            float v = fadeFraction * track.targetVolume;
+            try { track.player.setVolume(v, v); }
+            catch (Exception ignored) { }
+        }
     }
 
     private void fadeIn() {
         cancelFade();
         fadeStep = new Runnable() {
             @Override public void run() {
-                if (!wanted || player == null) return;
-                volume = Math.min(TARGET_VOLUME,
-                        volume + TARGET_VOLUME / FADE_STEPS);
-                try { player.setVolume(volume, volume); }
-                catch (Exception ignored) { return; }
-                if (volume < TARGET_VOLUME) {
+                if (!wanted) return;
+                fadeFraction = Math.min(1f,
+                        fadeFraction + 1f / FADE_STEPS);
+                applyVolumes();
+                if (fadeFraction < 1f) {
                     handler.postDelayed(this, FADE_STEP_MS);
                 }
             }
@@ -167,16 +231,18 @@ final class LauncherAmbientAudio {
                                     || change == AudioManager
                                             .AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
                                 cancelFade();
-                                if (player != null && player.isPlaying()) {
-                                    player.pause();
-                                }
+                                pausePlayers();
                             } else if (change
                                     == AudioManager.AUDIOFOCUS_GAIN
-                                    && wanted && player != null
-                                    && !player.isPlaying()) {
-                                volume = TARGET_VOLUME;
-                                player.setVolume(volume, volume);
-                                player.start();
+                                    && wanted) {
+                                // Focus is back: resume both layers
+                                // at full target volume (no re-fade,
+                                // matching the previous behavior).
+                                fadeFraction = 1f;
+                                for (Track track : tracks) {
+                                    startTrack(track);
+                                }
+                                applyVolumes();
                             }
                         } catch (Exception ignored) { }
                     })
@@ -195,35 +261,41 @@ final class LauncherAmbientAudio {
         focusHeld = false;
     }
 
-    private void releasePlayer() {
-        cancelFade();
-        if (player != null) {
-            try { player.release(); } catch (Exception ignored) { }
-            player = null;
+    private void releasePlayer(Track track) {
+        if (track.player != null) {
+            try { track.player.release(); } catch (Exception ignored) { }
+            track.player = null;
         }
     }
 
+    private void releasePlayers() {
+        cancelFade();
+        for (Track track : tracks) releasePlayer(track);
+    }
+
     /**
-     * Decode the base64 OGG into the cache dir once (versioned
-     * name, so a future loop replaces cleanly). Written to a
-     * temp file and renamed, so a killed decode never leaves a
-     * truncated file that later looks valid.
+     * Decode one layer's base64 OGG into the cache dir once
+     * (versioned name, so a future loop replaces cleanly).
+     * Written to a temp file and renamed, so a killed decode
+     * never leaves a truncated file that later looks valid.
      */
-    private File decodeAsset() {
-        File out = new File(context.getCacheDir(), CACHE_NAME);
+    private File decodeAsset(Track track) {
+        File out = new File(context.getCacheDir(), track.cacheName);
         if (out.isFile() && out.length() > 0) return out;
-        File tmp = new File(context.getCacheDir(), CACHE_NAME + ".tmp");
+        File tmp = new File(context.getCacheDir(), track.cacheName + ".tmp");
         try (InputStream in = new Base64InputStream(
-                context.getAssets().open(ASSET), Base64.DEFAULT);
+                context.getAssets().open(track.asset), Base64.DEFAULT);
              OutputStream os = new FileOutputStream(tmp)) {
             byte[] buf = new byte[16384];
             int n;
             while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
         } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return null;
         }
         if (tmp.length() == 0 || !tmp.renameTo(out)) {
+            //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return null;
         }

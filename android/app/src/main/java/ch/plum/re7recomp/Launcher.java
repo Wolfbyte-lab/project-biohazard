@@ -126,8 +126,16 @@ public class Launcher extends Activity {
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private View advancedPanel;
     private HeroBackgroundView heroBackground;
+    private LauncherVideoBackgroundView videoBackground;
     private LauncherAmbientAudio ambientAudio;
     private boolean launcherResumed;
+    // Game launch in flight: backdrop video/audio stay off from
+    // the Play tap until the return onResume. gameLaunchPaused
+    // distinguishes the brief onResume that still fires when the
+    // game is launched from onCreate (autostart) from the real
+    // return from the game.
+    private boolean launchingGame;
+    private boolean gameLaunchPaused;
     private Button[] settingsTabBtns;
     private View[] settingsPages;
     private int[] settingsTabLabelRes;
@@ -2702,6 +2710,14 @@ public class Launcher extends Activity {
         heroBackground = new HeroBackgroundView(this);
         root.addView(heroBackground, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Looping house video over the photo, under vignette/HUD/
+        // dock. INVISIBLE until its first frame renders; while it
+        // covers the photo the photo animation is stopped, and
+        // any video failure hands the backdrop back to the photo.
+        videoBackground = new LauncherVideoBackgroundView(this);
+        videoBackground.setListener(covering -> updateHeroAnimation());
+        root.addView(videoBackground, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         View vignette = new View(this);
         vignette.setBackground(new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -3261,6 +3277,10 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (videoBackground != null) {
+            videoBackground.release();
+            videoBackground = null;
+        }
         if (ambientAudio != null) {
             ambientAudio.release();
             ambientAudio = null;
@@ -3273,18 +3293,39 @@ public class Launcher extends Activity {
         super.onDestroy();
     }
 
-    /** Shows/hides the settings panel and pauses the animated hero
-     *  backdrop while it is covered (no point burning Mali cycles
-     *  drawing fog nobody can see). */
+    private boolean isPanelOpen() {
+        return advancedPanel != null
+                && advancedPanel.getVisibility() == View.VISIBLE;
+    }
+
+    /** Photo backdrop animates only when it is actually the
+     *  visible backdrop: hero screen resumed, panel closed, game
+     *  not launching, and the video not covering it (video
+     *  failure/uncover re-enables the photo automatically). */
+    private void updateHeroAnimation() {
+        if (heroBackground == null) return;
+        heroBackground.setAnimationPaused(isPanelOpen()
+                || !launcherResumed || launchingGame
+                || (videoBackground != null && videoBackground.isCovering()));
+    }
+
+    /** Shows/hides the settings panel and pauses the backdrop
+     *  video, photo animation and ambient audio while it is
+     *  covered (no point burning Mali cycles on what nobody
+     *  can see or hear). */
     private void setAdvancedPanelVisible(boolean visible) {
         if (advancedPanel != null) {
             advancedPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
         }
-        if (heroBackground != null) heroBackground.setAnimationPaused(visible);
-        // Ambient wind/leaves only on the hero screen itself.
+        if (videoBackground != null) {
+            videoBackground.setWanted(!visible && launcherResumed
+                    && !launchingGame);
+        }
+        updateHeroAnimation();
+        // Ambient piano/wind only on the hero screen itself.
         if (visible) {
             if (ambientAudio != null) ambientAudio.stop();
-        } else if (launcherResumed) {
+        } else if (launcherResumed && !launchingGame) {
             startAmbientAudio();
         }
     }
@@ -3296,7 +3337,9 @@ public class Launcher extends Activity {
 
     @Override protected void onPause() {
         launcherResumed = false;
-        if (heroBackground != null) heroBackground.setAnimationPaused(true);
+        if (launchingGame) gameLaunchPaused = true;
+        if (videoBackground != null) videoBackground.setWanted(false);
+        updateHeroAnimation();
         if (ambientAudio != null) ambientAudio.stop();
         super.onPause();
     }
@@ -3304,12 +3347,22 @@ public class Launcher extends Activity {
     @Override protected void onResume() {
         super.onResume();
         launcherResumed = true;
-        boolean panelOpen = advancedPanel != null
-                && advancedPanel.getVisibility() == View.VISIBLE;
-        if (heroBackground != null) {
-            heroBackground.setAnimationPaused(panelOpen);
+        // Autostart launches the game from onCreate, yet this
+        // activity still gets a brief onResume before pausing;
+        // backdrop video/audio must not start for that blip.
+        // Only the return from the game (a pause happened in
+        // between) clears the launch state.
+        boolean launchBlip = launchingGame && !gameLaunchPaused;
+        if (launchingGame && gameLaunchPaused) {
+            launchingGame = false;
+            gameLaunchPaused = false;
         }
-        if (!panelOpen) startAmbientAudio();
+        boolean panelOpen = isPanelOpen();
+        if (videoBackground != null) {
+            videoBackground.setWanted(!panelOpen && !launchBlip);
+        }
+        updateHeroAnimation();
+        if (!panelOpen && !launchBlip) startAmbientAudio();
         maybeAutoImportEmbeddedCache();
         updateJitCacheButton();
         updateSettingButtons();
@@ -3459,8 +3512,20 @@ public class Launcher extends Activity {
         } else {
             i.putExtra("vk_driver", p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
         }
+        // Backdrop video and ambient audio stop before the game
+        // takes the screen; the return onResume restarts them.
+        launchingGame = true;
+        gameLaunchPaused = false;
+        if (videoBackground != null) videoBackground.setWanted(false);
+        updateHeroAnimation();
         if (ambientAudio != null) ambientAudio.stop();
-        startActivity(i);
+        try {
+            startActivity(i);
+        } catch (RuntimeException e) {
+            launchingGame = false;
+            updateHeroAnimation();
+            throw e;
+        }
     }
 
     private void pickPack() {
