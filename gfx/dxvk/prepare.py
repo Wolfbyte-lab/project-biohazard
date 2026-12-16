@@ -2135,6 +2135,7 @@ replace("src/d3d11/d3d11_device.cpp",
         "      hp_wsi_target_size(&rw, &rh);\n"
         "      if (rw && rh && desc.Width >= rw && desc.Height >= rh\n"
         "       && pDesc->MipLevels <= 1\n"
+        "       && !(pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL)\n"
         "       && (desc.Width != rw || desc.Height != rh)) {\n"
         "        float a = float(desc.Width) / float(desc.Height);\n"
         "        float b = float(rw) / float(rh);\n"
