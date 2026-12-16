@@ -1025,6 +1025,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
 
+    /* hp: no implicit flush at a render-target change. DXVK's timer-driven flush submits
+     * everything queued at that boundary; the frame that carries a new render pass then arrives
+     * as one enormous submission and never completes. The bridge places its own boundaries. */
+    setenv("HP_DXVK_IMPLICIT_FLUSH", "0", 1);
     if (!getenv("DXVK_CONFIG_FILE")) {
         char confp[1200];
         snprintf(confp, sizeof confp, "%s/dxvk.conf", w64_userdir);
