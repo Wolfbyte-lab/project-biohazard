@@ -24,7 +24,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -129,6 +128,12 @@ public class Launcher extends Activity {
     private HeroBackgroundView heroBackground;
     private Button[] settingsTabBtns;
     private View[] settingsPages;
+    private int[] settingsTabLabelRes;
+    private int[] settingsTabSubRes;
+    private int[] settingsHeaderSubRes;
+    private TextView settingsHeaderTitle, settingsHeaderSub;
+    private TextView settingsPresetPill, settingsProfileName, settingsProfileSummary;
+    private final List<Button> settingRowBtns = new ArrayList<>();
     private int selectedSettingsTab;
     private OnBackInvokedCallback backCallback;
     static final String PREF_HERO_PROFILE = "hero_profile"; // mali_g99 | balanced | custom
@@ -390,8 +395,29 @@ public class Launcher extends Activity {
         else if (rumble == 2) rStr = R.string.rumble_phone;
         else if (rumble == 0) rStr = R.string.rumble_off;
         rumbleBtn.setText(getString(R.string.setting_rumble, getString(rStr)));
+        restyleSettingRows();
         updateHero(p);
     }
+
+    // Figma palette (SPEC.md, 2400x1080 frames; dp below is px/2.5,
+    // the 960x432 reference scale, rounded for readability).
+    private static final int COL_CHARCOAL = 0xFF0D110E;
+    private static final int COL_SIDEBAR = 0xFF101511;
+    private static final int COL_PANEL = 0xFF151B16;
+    private static final int COL_PANEL_ALT = 0xFF1A211A;
+    private static final int COL_MOSS = 0xFF2E3B2F;
+    private static final int COL_MOSS_LIGHT = 0xFF8FA382;
+    private static final int COL_AMBER = 0xFFE8A33D;
+    private static final int COL_AMBER_LIGHT = 0xFFF2B04A;
+    private static final int COL_TEXT = 0xFFF3EFE6;
+    private static final int COL_MUTED = 0xFFC9C2B2;
+    private static final int COL_SUCCESS = 0xFFA8D69A;
+    // Glass fills / strokes with the spec alpha baked in.
+    private static final int COL_PILL_GLASS = 0xC7121812;  // #121812 @78%
+    private static final int COL_DOCK_GLASS = 0xDB0E130F;  // #0E130F @86%
+    private static final int COL_CARD_GLASS = 0xE01A211A;  // #1A211A @88%
+    private static final int COL_PILL_STROKE = 0x47D8C9A3; // #D8C9A3 @28%
+    private static final int COL_MOSS_STROKE = 0x38A8B99A; // #A8B99A @22%
 
     private GradientDrawable heroBg(int fill, int stroke, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
@@ -401,23 +427,109 @@ public class Launcher extends Activity {
         return d;
     }
 
+    /** One segment of the top-right status pill (Figma: a single
+     *  pill with dot-separated segments, not nested pills). */
     private TextView heroPill(String text) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextColor(Color.rgb(232, 226, 214));
+        t.setTextColor(COL_TEXT);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         t.setSingleLine(true);
-        t.setPadding(dp(10), dp(5), dp(10), dp(5));
-        t.setBackground(heroBg(Color.argb(150, 24, 30, 24), Color.argb(120, 190, 170, 120), 14));
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        return t;
+    }
+
+    private TextView heroDot() {
+        TextView t = new TextView(this);
+        t.setText(" · ");
+        t.setTextColor(COL_AMBER);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        t.setSingleLine(true);
         return t;
     }
 
     private void styleHeroButton(Button btn, int fill, int stroke) {
-        btn.setTextColor(Color.rgb(240, 234, 222));
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTextColor(COL_TEXT);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         btn.setAllCaps(false);
-        btn.setBackground(heroBg(fill, stroke, 14));
-        btn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        btn.setBackground(heroBg(fill, stroke, 10));
+        btn.setPadding(dp(12), dp(6), dp(12), dp(6));
+    }
+
+    /** LAUNCH / Done gradient from the spec: #6B120D -> #B82917 ->
+     *  #E85C21 left-to-right, amber stroke @55%. */
+    private GradientDrawable playGradientBg(boolean enabled) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                enabled
+                        ? new int[] { 0xFF6B120D, 0xFFB82917, 0xFFE85C21 }
+                        : new int[] { 0xFF3A1A16, 0xFF57241C, 0xFF6E3524 });
+        d.setCornerRadius(dp(10));
+        d.setStroke(dp(1), Color.argb(140, 242, 176, 74));
+        return d;
+    }
+
+    private void stylePlayButton(Button btn) {
+        android.graphics.drawable.StateListDrawable bg =
+                new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[] { -android.R.attr.state_enabled }, playGradientBg(false));
+        bg.addState(new int[0], playGradientBg(true));
+        btn.setBackground(bg);
+        btn.setTextColor(COL_TEXT);
+        btn.setAllCaps(false);
+        btn.setElevation(dp(6));
+        btn.setOutlineAmbientShadowColor(Color.argb(140, 217, 64, 20));
+        btn.setOutlineSpotShadowColor(Color.argb(140, 217, 64, 20));
+    }
+
+    /** Two-line dock/profile text: bold warm first line, muted
+     *  smaller second line (Figma profile card / dock labels). */
+    private CharSequence twoLineText(String first, String second,
+                                     float firstSp, float secondSp, int firstColor) {
+        String text = second == null || second.isEmpty() ? first : first + "\n" + second;
+        android.text.SpannableString s = new android.text.SpannableString(text);
+        s.setSpan(new android.text.style.AbsoluteSizeSpan(
+                        (int) TypedValue.applyDimension(
+                                TypedValue.COMPLEX_UNIT_SP, firstSp,
+                                getResources().getDisplayMetrics())),
+                0, first.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                0, first.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new android.text.style.ForegroundColorSpan(firstColor),
+                0, first.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (text.length() > first.length()) {
+            s.setSpan(new android.text.style.AbsoluteSizeSpan(
+                            (int) TypedValue.applyDimension(
+                                    TypedValue.COMPLEX_UNIT_SP, secondSp,
+                                    getResources().getDisplayMetrics())),
+                    first.length() + 1, text.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            s.setSpan(new android.text.style.ForegroundColorSpan(COL_MUTED),
+                    first.length() + 1, text.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return s;
+    }
+
+    /** Option-row value emphasis: the buttons cycle values on tap
+     *  (there is no real segmented control to reparent), so the
+     *  value after "Label: " gets the spec amber/bold treatment
+     *  that the Figma segmented-active segment carries. */
+    private void restyleSettingRows() {
+        for (Button btn : settingRowBtns) {
+            if (btn == null || btn.getText() == null) continue;
+            String text = btn.getText().toString();
+            int sep = text.indexOf(": ");
+            if (sep < 0 || sep + 2 >= text.length()) continue;
+            android.text.SpannableString s = new android.text.SpannableString(text);
+            s.setSpan(new android.text.style.ForegroundColorSpan(COL_AMBER_LIGHT),
+                    sep + 2, text.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            s.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                    sep + 2, text.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            btn.setText(s);
+        }
     }
 
     private void updateHero(SharedPreferences p) {
@@ -429,17 +541,34 @@ public class Launcher extends Activity {
         String summary = getString(R.string.hero_profile_summary,
                 p.getString(PREF_RES, defaultRes()),
                 "on".equals(p.getString(PREF_INTERLACED, "auto")) ? "Interlaced" : "Progressive",
-                p.getInt(PREF_FPS, defaultFps()),
-                p.getString(PREF_VRAM_MB, "2048"));
-        heroProfileBtn.setText(getString(name) + "\n" + summary);
+                p.getInt(PREF_FPS, defaultFps()));
+        heroProfileBtn.setText(twoLineText("✓  " + getString(name), summary,
+                17f, 11f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
-        heroCacheBtn.setText(getString(R.string.hero_cache_pdata,
-                getString(all ? R.string.opt_on : R.string.opt_off)));
-        if (heroDriverPill != null) heroDriverPill.setText(driverLabel(p));
+        heroCacheBtn.setText(twoLineText(
+                "◈  " + getString(R.string.hero_cache_pdata),
+                getString(all ? R.string.opt_on : R.string.opt_off),
+                13f, 10f, COL_TEXT));
+        if (heroDriverPill != null) {
+            String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+            VulkanDriverManager.CustomDriver sel =
+                    VulkanDriverManager.findSelected(this, p);
+            String shortDrv = "turnip".equals(mode) ? "Turnip"
+                    : "system".equals(mode) ? "System"
+                    : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
+                    : VulkanDriverManager.findPanVk(this) != null ? "PanVK" : "Auto";
+            heroDriverPill.setText(getString(R.string.hero_driver_pill, shortDrv));
+        }
         if (heroCachePill != null) {
             long bytes = optimizedCacheBytes();
             heroCachePill.setText(getString(R.string.hero_cache_pill, cacheSizeLabel(bytes)));
         }
+        if (settingsPresetPill != null) {
+            settingsPresetPill.setText(
+                    getString(R.string.settings_preset_pill, getString(name)));
+        }
+        if (settingsProfileName != null) settingsProfileName.setText(getString(name));
+        if (settingsProfileSummary != null) settingsProfileSummary.setText(summary);
     }
 
     private void cycleHeroProfile() {
@@ -2566,7 +2695,7 @@ public class Launcher extends Activity {
                 GradientDrawable.Orientation.TL_BR,
                 new int[] { Color.rgb(38, 48, 34), Color.rgb(18, 22, 17), Color.rgb(8, 9, 8) });
         root.setBackground(heroGradient);
-        // Animated Baker-house backdrop (vector canvas, no bitmap):
+        // Animated Baker-house backdrop (photographic hero_house):
         // sits over the gradient, under the vignette/HUD/dock.
         heroBackground = new HeroBackgroundView(this);
         root.addView(heroBackground, new FrameLayout.LayoutParams(
@@ -2578,100 +2707,171 @@ public class Launcher extends Activity {
         root.addView(vignette, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Figma 01: margin 72, pills h92 r46, dock h164 r38,
+        // cards h116 r26 (px/2.5 -> dp). Amber accent line on top.
+        View accentLine = new View(this);
+        accentLine.setBackgroundColor(Color.argb(230, 232, 163, 61));
+        root.addView(accentLine, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
+
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setPadding(dp(18), dp(14), dp(18), dp(16));
+        hero.setPadding(dp(29), dp(22), dp(29), dp(20));
         root.addView(hero, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        LinearLayout topHud = new LinearLayout(this);
-        topHud.setOrientation(LinearLayout.HORIZONTAL);
-        topHud.setGravity(Gravity.CENTER_VERTICAL);
-        topHud.setPadding(dp(14), dp(8), dp(14), dp(8));
-        topHud.setBackground(heroBg(Color.argb(150, 16, 20, 16), Color.argb(110, 190, 170, 120), 18));
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Left pill: title (920 wide in the frame).
+        LinearLayout titlePill = new LinearLayout(this);
+        titlePill.setOrientation(LinearLayout.HORIZONTAL);
+        titlePill.setGravity(Gravity.CENTER_VERTICAL);
+        titlePill.setPadding(dp(20), 0, dp(16), 0);
+        titlePill.setBackground(heroBg(COL_PILL_GLASS, COL_PILL_STROKE, 18));
         TextView heroTitle = new TextView(this);
-        heroTitle.setText(getString(R.string.hero_title, BuildConfig.VERSION_NAME));
-        heroTitle.setTextColor(Color.rgb(240, 234, 222));
+        String titleText = "◉  " + getString(R.string.hero_title);
+        android.text.SpannableString titleSpan =
+                new android.text.SpannableString(titleText);
+        int maliAt = titleText.indexOf("MALI");
+        if (maliAt >= 0) {
+            titleSpan.setSpan(new android.text.style.ForegroundColorSpan(COL_AMBER_LIGHT),
+                    maliAt, titleText.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        titleSpan.setSpan(new android.text.style.ForegroundColorSpan(COL_AMBER_LIGHT),
+                0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        heroTitle.setText(titleSpan);
+        heroTitle.setTextColor(COL_TEXT);
         heroTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         heroTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        heroTitle.setLetterSpacing(0.03f);
         heroTitle.setSingleLine(true);
-        topHud.addView(heroTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        heroTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titlePill.addView(heroTitle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        topRow.addView(titlePill, new LinearLayout.LayoutParams(0, dp(37), 920f));
+
+        // Frame gap between the pills (256px).
+        topRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 256f));
+
+        // Right pill: version / GPU / JIT cache / driver segments
+        // (1080 wide in the frame). Cache size is real; the frame's
+        // "100%" is not a value the app knows, so it is not faked.
+        LinearLayout statusPill = new LinearLayout(this);
+        statusPill.setOrientation(LinearLayout.HORIZONTAL);
+        statusPill.setGravity(Gravity.CENTER_VERTICAL);
+        statusPill.setPadding(dp(20), 0, dp(10), 0);
+        statusPill.setBackground(heroBg(COL_PILL_GLASS, COL_PILL_STROKE, 18));
+        statusPill.addView(heroPill(
+                getString(R.string.hero_status_version, BuildConfig.VERSION_NAME)));
+        statusPill.addView(heroDot());
         heroGpuPill = heroPill(getString(R.string.hero_gpu_pill));
-        topHud.addView(heroGpuPill);
-        heroDriverPill = heroPill("");
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pillLp.leftMargin = dp(8);
-        topHud.addView(heroDriverPill, pillLp);
+        statusPill.addView(heroGpuPill);
+        statusPill.addView(heroDot());
         heroCachePill = heroPill("");
-        topHud.addView(heroCachePill, pillLp);
+        heroCachePill.setTextColor(COL_SUCCESS);
+        statusPill.addView(heroCachePill);
+        statusPill.addView(heroDot());
+        heroDriverPill = heroPill("");
+        statusPill.addView(heroDriverPill, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Export-log shortcut kept from the previous HUD as a small
+        // icon button inside the status pill (also in Tools).
         heroExportBtn = new Button(this);
-        heroExportBtn.setText(R.string.hero_export_log);
+        heroExportBtn.setText("↓");
+        heroExportBtn.setContentDescription(getString(R.string.hero_export_log));
         heroExportBtn.setOnClickListener(v -> exportRuntimeLog());
-        styleHeroButton(heroExportBtn, Color.argb(170, 34, 40, 32), Color.argb(140, 190, 170, 120));
-        LinearLayout.LayoutParams exportLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        exportLp.leftMargin = dp(8);
-        topHud.addView(heroExportBtn, exportLp);
-        hero.addView(topHud);
+        heroExportBtn.setTextColor(COL_AMBER_LIGHT);
+        heroExportBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        heroExportBtn.setAllCaps(false);
+        heroExportBtn.setBackgroundColor(Color.TRANSPARENT);
+        heroExportBtn.setPadding(dp(6), 0, dp(6), 0);
+        statusPill.addView(heroExportBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(37)));
+        topRow.addView(statusPill, new LinearLayout.LayoutParams(0, dp(37), 1080f));
+        hero.addView(topRow);
 
         View spacer = new View(this);
         hero.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
 
-        status.setTextColor(Color.rgb(236, 232, 228));
-        status.setBackground(heroBg(Color.argb(140, 10, 12, 10), 0, 12));
-        status.setPadding(dp(12), dp(8), dp(12), dp(8));
-        hero.addView(status);
+        // Live status/progress stay functional above the dock; the
+        // frame has neither, so they are kept as a slim pill that
+        // only carries text (progress bar is GONE unless busy).
+        status.setTextColor(COL_MUTED);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        status.setBackground(heroBg(Color.argb(150, 13, 17, 14), COL_MOSS_STROKE, 12));
+        status.setPadding(dp(12), dp(5), dp(12), dp(5));
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.gravity = Gravity.START;
+        hero.addView(status, statusLp);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
-        barLp.topMargin = dp(8);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
+        barLp.topMargin = dp(6);
         hero.addView(bar, barLp);
 
+        // Bottom dock: padding 24, gap 20, cards 820/330/330/656.
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
         dock.setGravity(Gravity.CENTER_VERTICAL);
         dock.setPadding(dp(10), dp(10), dp(10), dp(10));
-        dock.setBackground(heroBg(Color.argb(175, 14, 17, 14), Color.argb(110, 190, 170, 120), 20));
+        dock.setBackground(heroBg(COL_DOCK_GLASS, COL_MOSS_STROKE, 15));
         LinearLayout.LayoutParams dockLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dockLp.topMargin = dp(12);
+        dockLp.topMargin = dp(10);
 
         heroProfileBtn = new Button(this);
         heroProfileBtn.setOnClickListener(v -> cycleHeroProfile());
-        styleHeroButton(heroProfileBtn, Color.argb(190, 30, 36, 28), Color.argb(170, 205, 180, 125));
-        heroProfileBtn.setGravity(Gravity.CENTER_VERTICAL);
-        dock.addView(heroProfileBtn, new LinearLayout.LayoutParams(0, dp(64), 1.5f));
+        styleHeroButton(heroProfileBtn, COL_CARD_GLASS, COL_PILL_STROKE);
+        heroProfileBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        heroProfileBtn.setPadding(dp(16), dp(4), dp(12), dp(4));
+        dock.addView(heroProfileBtn, new LinearLayout.LayoutParams(0, dp(52), 820f));
 
         heroCacheBtn = new Button(this);
         heroCacheBtn.setOnClickListener(v -> {
             if (jitPrecompileAllBtn != null) jitPrecompileAllBtn.performClick();
         });
-        styleHeroButton(heroCacheBtn, Color.argb(190, 30, 36, 28), Color.argb(120, 190, 170, 120));
-        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(0, dp(64), 0.8f);
-        centerLp.leftMargin = dp(10);
-        dock.addView(heroCacheBtn, centerLp);
+        styleHeroButton(heroCacheBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
+        heroCacheBtn.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams cacheLp = new LinearLayout.LayoutParams(0, dp(52), 330f);
+        cacheLp.leftMargin = dp(8);
+        dock.addView(heroCacheBtn, cacheLp);
 
         heroSettingsBtn = new Button(this);
-        heroSettingsBtn.setText(R.string.hero_advanced_settings);
+        heroSettingsBtn.setText(twoLineText("≡",
+                getString(R.string.hero_advanced_settings), 14f, 12f, COL_AMBER_LIGHT));
         heroSettingsBtn.setOnClickListener(v -> setAdvancedPanelVisible(
                 advancedPanel == null
                         || advancedPanel.getVisibility() != View.VISIBLE));
-        styleHeroButton(heroSettingsBtn, Color.argb(190, 30, 36, 28), Color.argb(120, 190, 170, 120));
-        dock.addView(heroSettingsBtn, centerLp);
+        styleHeroButton(heroSettingsBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
+        heroSettingsBtn.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(0, dp(52), 330f);
+        settingsLp.leftMargin = dp(8);
+        dock.addView(heroSettingsBtn, settingsLp);
 
         play.setText(R.string.hero_play);
-        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         play.setTypeface(Typeface.DEFAULT_BOLD);
-        styleHeroButton(play, Color.rgb(178, 44, 32), Color.rgb(255, 150, 80));
-        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(0, dp(64), 1.1f);
-        playLp.leftMargin = dp(10);
+        play.setLetterSpacing(0.04f);
+        stylePlayButton(play);
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        play.setPadding(dp(12), dp(4), dp(12), dp(4));
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(0, dp(52), 656f);
+        playLp.leftMargin = dp(8);
         dock.addView(play, playLp);
 
+        // Cancel only exists while busy (import/download); it joins
+        // the dock then and is GONE in the idle Figma layout.
         cancelBtn.setVisibility(View.GONE);
+        styleHeroButton(cancelBtn, COL_CARD_GLASS, COL_PILL_STROKE);
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(64));
-        cancelLp.leftMargin = dp(10);
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(52));
+        cancelLp.leftMargin = dp(8);
         dock.addView(cancelBtn, cancelLp);
         hero.addView(dock, dockLp);
 
@@ -2683,78 +2883,184 @@ public class Launcher extends Activity {
         // the container layout and row styling are new, so nothing
         // about stored settings or behavior changes.
         FrameLayout panel = new FrameLayout(this);
-        panel.setBackgroundColor(Color.argb(246, 14, 17, 14));
+        panel.setBackgroundColor(COL_CHARCOAL);
         panel.setVisibility(View.GONE);
 
         LinearLayout sheet = new LinearLayout(this);
-        sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setPadding(dp(18), dp(12), dp(18), dp(14));
+        sheet.setOrientation(LinearLayout.HORIZONTAL);
         panel.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        View sheetAccent = new View(this);
+        sheetAccent.setBackgroundColor(Color.argb(230, 232, 163, 61));
+        panel.addView(sheetAccent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
-        // Header: original title/credit/version, close on the right.
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout headerText = new LinearLayout(this);
-        headerText.setOrientation(LinearLayout.VERTICAL);
-        col.removeView(title);
-        col.removeView(credit);
-        col.removeView(sub);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        sub.setPadding(0, 0, 0, 0);
-        headerText.addView(title);
-        headerText.addView(credit);
-        headerText.addView(sub);
-        header.addView(headerText, new LinearLayout.LayoutParams(
+        // Sidebar 560/2400 of the width, padding 44px -> 18dp.
+        LinearLayout sidebar = new LinearLayout(this);
+        sidebar.setOrientation(LinearLayout.VERTICAL);
+        sidebar.setBackgroundColor(COL_SIDEBAR);
+        sidebar.setPadding(dp(18), dp(18), dp(18), dp(14));
+        sheet.addView(sidebar, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.MATCH_PARENT, 560f));
+
+        TextView eyebrow = new TextView(this);
+        eyebrow.setText(getString(R.string.hero_title));
+        eyebrow.setTextColor(COL_AMBER);
+        eyebrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        eyebrow.setTypeface(Typeface.DEFAULT_BOLD);
+        eyebrow.setLetterSpacing(0.08f);
+        eyebrow.setSingleLine(true);
+        eyebrow.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sidebar.addView(eyebrow);
+
+        TextView settingsTitle = new TextView(this);
+        settingsTitle.setText(R.string.settings_title);
+        settingsTitle.setTextColor(COL_TEXT);
+        settingsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        settingsTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsTitle.setPadding(0, dp(4), 0, dp(12));
+        sidebar.addView(settingsTitle);
+
+        // Profile card (display; tapping the dock profile or Reset
+        // Preset is what changes/applies a profile).
+        LinearLayout profileCard = new LinearLayout(this);
+        profileCard.setOrientation(LinearLayout.HORIZONTAL);
+        profileCard.setGravity(Gravity.CENTER_VERTICAL);
+        profileCard.setPadding(dp(12), dp(8), dp(12), dp(8));
+        profileCard.setBackground(heroBg(COL_PANEL_ALT, COL_PILL_STROKE, 10));
+        TextView profileCheck = new TextView(this);
+        profileCheck.setText("✓");
+        profileCheck.setTextColor(COL_AMBER_LIGHT);
+        profileCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        profileCheck.setTypeface(Typeface.DEFAULT_BOLD);
+        profileCheck.setGravity(Gravity.CENTER);
+        profileCheck.setBackground(heroBg(0xFF3A4A38, 0, 14));
+        profileCard.addView(profileCheck, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        LinearLayout profileText = new LinearLayout(this);
+        profileText.setOrientation(LinearLayout.VERTICAL);
+        profileText.setPadding(dp(10), 0, 0, 0);
+        settingsProfileName = new TextView(this);
+        settingsProfileName.setTextColor(COL_TEXT);
+        settingsProfileName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        settingsProfileName.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsProfileName.setSingleLine(true);
+        settingsProfileName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        profileText.addView(settingsProfileName);
+        settingsProfileSummary = new TextView(this);
+        settingsProfileSummary.setTextColor(COL_MUTED);
+        settingsProfileSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        settingsProfileSummary.setSingleLine(true);
+        settingsProfileSummary.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        profileText.addView(settingsProfileSummary);
+        profileCard.addView(profileText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button closePanelBtn = new Button(this);
-        closePanelBtn.setText(R.string.hero_close);
-        closePanelBtn.setOnClickListener(v -> setAdvancedPanelVisible(false));
-        styleHeroButton(closePanelBtn, Color.argb(220, 40, 34, 30), Color.argb(170, 205, 180, 125));
-        header.addView(closePanelBtn);
-        sheet.addView(header);
+        sidebar.addView(profileCard);
 
-        // Category tab bar (scrolls sideways on narrow windows).
-        int[] tabLabels = {
+        // Category tabs: nav rows 472x98 r22 gap 18 -> 42dp, r9, gap 7.
+        settingsTabLabelRes = new int[] {
                 R.string.settings_tab_graphics,
                 R.string.settings_tab_performance,
                 R.string.settings_tab_driver,
                 R.string.settings_tab_data,
                 R.string.settings_tab_tools };
-        LinearLayout tabBar = new LinearLayout(this);
-        tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        tabBar.setPadding(0, dp(10), 0, dp(4));
-        settingsTabBtns = new Button[tabLabels.length];
-        for (int i = 0; i < tabLabels.length; i++) {
+        settingsTabSubRes = new int[] {
+                R.string.settings_tab_graphics_sub,
+                R.string.settings_tab_performance_sub,
+                R.string.settings_tab_driver_sub,
+                R.string.settings_tab_data_sub,
+                R.string.settings_tab_tools_sub };
+        settingsHeaderSubRes = new int[] {
+                R.string.settings_header_graphics_sub,
+                R.string.settings_header_performance_sub,
+                R.string.settings_header_driver_sub,
+                R.string.settings_header_data_sub,
+                R.string.settings_header_tools_sub };
+        settingsTabBtns = new Button[settingsTabLabelRes.length];
+        for (int i = 0; i < settingsTabLabelRes.length; i++) {
             final int idx = i;
             Button tab = new Button(this);
-            tab.setText(tabLabels[i]);
             tab.setOnClickListener(v -> selectSettingsTab(idx));
+            tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             settingsTabBtns[i] = tab;
             LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-            if (i > 0) tabLp.leftMargin = dp(8);
-            tabBar.addView(tab, tabLp);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+            tabLp.topMargin = dp(7);
+            sidebar.addView(tab, tabLp);
         }
-        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
-        tabScroll.setHorizontalScrollBarEnabled(false);
-        tabScroll.addView(tabBar);
-        sheet.addView(tabScroll);
+
+        View sidebarSpacer = new View(this);
+        sidebar.addView(sidebarSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
+
+        // Footer: original credit (still tappable) + version line.
+        col.removeView(title);
+        col.removeView(credit);
+        col.removeView(sub);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        title.setTextColor(COL_MUTED);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sidebar.addView(title);
+        credit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        credit.setTextColor(COL_MUTED);
+        credit.setPadding(0, dp(6), 0, 0);
+        sidebar.addView(credit);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        sub.setTextColor(Color.rgb(150, 144, 128));
+        sub.setPadding(0, dp(2), 0, 0);
+        sidebar.addView(sub);
+
+        // Main column: x640 w1688, right margin 72 (px/2.5).
+        LinearLayout main = new LinearLayout(this);
+        main.setOrientation(LinearLayout.VERTICAL);
+        main.setPadding(dp(32), dp(20), dp(29), dp(16));
+        sheet.addView(main, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.MATCH_PARENT, 1840f));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout headerText = new LinearLayout(this);
+        headerText.setOrientation(LinearLayout.VERTICAL);
+        settingsHeaderTitle = new TextView(this);
+        settingsHeaderTitle.setTextColor(COL_TEXT);
+        settingsHeaderTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        settingsHeaderTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsHeaderTitle.setSingleLine(true);
+        headerText.addView(settingsHeaderTitle);
+        settingsHeaderSub = new TextView(this);
+        settingsHeaderSub.setTextColor(COL_MUTED);
+        settingsHeaderSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        settingsHeaderSub.setSingleLine(true);
+        settingsHeaderSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headerText.addView(settingsHeaderSub);
+        header.addView(headerText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        settingsPresetPill = new TextView(this);
+        settingsPresetPill.setTextColor(COL_TEXT);
+        settingsPresetPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        settingsPresetPill.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsPresetPill.setSingleLine(true);
+        settingsPresetPill.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        settingsPresetPill.setPadding(dp(16), dp(7), dp(16), dp(7));
+        settingsPresetPill.setBackground(heroBg(COL_PANEL_ALT, COL_PILL_STROKE, 16));
+        header.addView(settingsPresetPill);
+        main.addView(header);
 
         // One scrollable page per category; scroll position is kept
         // per tab because each page is its own ScrollView.
         FrameLayout pageHost = new FrameLayout(this);
-        sheet.addView(pageHost, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        settingsPages = new View[tabLabels.length];
-        LinearLayout[] pages = new LinearLayout[tabLabels.length];
-        for (int i = 0; i < tabLabels.length; i++) {
+        LinearLayout.LayoutParams pageHostLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        pageHostLp.topMargin = dp(8);
+        main.addView(pageHost, pageHostLp);
+        settingsPages = new View[settingsTabLabelRes.length];
+        LinearLayout[] pages = new LinearLayout[settingsTabLabelRes.length];
+        for (int i = 0; i < settingsTabLabelRes.length; i++) {
             ScrollView pageScroll = new ScrollView(this);
             pageScroll.setFillViewport(true);
             LinearLayout page = new LinearLayout(this);
             page.setOrientation(LinearLayout.VERTICAL);
-            page.setPadding(dp(2), dp(6), dp(2), dp(10));
+            page.setPadding(0, dp(2), 0, dp(8));
             pageScroll.addView(page);
             pageHost.addView(pageScroll, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2763,10 +3069,8 @@ public class Launcher extends Activity {
             pages[i] = page;
         }
 
-        // Graphics
-        addSettingRow(pages[0], maliPresetBtn);
-        maliPresetBtn.setBackground(heroBg(
-                Color.argb(225, 96, 34, 26), Color.argb(190, 255, 150, 80), 14));
+        // Graphics (maliPresetBtn lives in the action bar below as
+        // Reset Preset -- same object, same listener).
         addSettingRow(pages[0], presetBtn);
         addSettingRow(pages[0], resBtn);
         addSettingRow(pages[0], aspectBtn);
@@ -2809,11 +3113,55 @@ public class Launcher extends Activity {
         addSettingRow(pages[4], summaryBtn);
         addSettingRow(pages[4], backupSavesBtn);
         col.removeView(helpView);
+        helpView.setTextColor(COL_MUTED);
         LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         helpLp.topMargin = dp(12);
         pages[4].addView(helpView, helpLp);
+
+        // Action bar (Figma: h104 r28; buttons h72 r36 -> 29dp).
+        // Settings apply on tap in this app, so there is no pending
+        // state for a transactional Apply: the gradient button is
+        // Done (closes the sheet, same as back), and Reset Preset
+        // is the original Mali G99 preset button.
+        LinearLayout actionBar = new LinearLayout(this);
+        actionBar.setOrientation(LinearLayout.HORIZONTAL);
+        actionBar.setGravity(Gravity.CENTER_VERTICAL);
+        actionBar.setPadding(dp(16), dp(7), dp(10), dp(7));
+        actionBar.setBackground(heroBg(COL_PANEL, COL_MOSS_STROKE, 11));
+        TextView actionNote = new TextView(this);
+        actionNote.setText(R.string.settings_action_note);
+        actionNote.setTextColor(COL_MUTED);
+        actionNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        actionNote.setSingleLine(true);
+        actionNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        actionBar.addView(actionNote, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ViewGroup maliParent = (ViewGroup) maliPresetBtn.getParent();
+        if (maliParent != null) maliParent.removeView(maliPresetBtn);
+        maliPresetBtn.setText(R.string.settings_reset_preset);
+        styleHeroButton(maliPresetBtn, COL_PANEL_ALT, COL_MOSS_STROKE);
+        maliPresetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        maliPresetBtn.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 15));
+        maliPresetBtn.setPadding(dp(18), 0, dp(18), 0);
+        actionBar.addView(maliPresetBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        Button closePanelBtn = new Button(this);
+        closePanelBtn.setText(R.string.settings_done);
+        closePanelBtn.setOnClickListener(v -> setAdvancedPanelVisible(false));
+        closePanelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        stylePlayButton(closePanelBtn);
+        closePanelBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        closePanelBtn.setPadding(dp(24), 0, dp(24), 0);
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        doneLp.leftMargin = dp(10);
+        actionBar.addView(closePanelBtn, doneLp);
+        LinearLayout.LayoutParams actionBarLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionBarLp.topMargin = dp(8);
+        main.addView(actionBar, actionBarLp);
 
         selectSettingsTab(0);
         advancedPanel = panel;
@@ -2835,25 +3183,34 @@ public class Launcher extends Activity {
     /** GameHub-style settings row: full-width card in the hero
      *  palette, label left-aligned. Styling only -- the button, its
      *  listener and its preference are the original ones. */
+    /** GameHub-style option row (Figma: h108 r24, step 122,
+     *  padding-x 36 -> 44dp, r10, gap 6, padding-x 14). Styling
+     *  only -- the button, its listener and its preference are the
+     *  original ones, reparented into the category page. */
     private void addSettingRow(LinearLayout page, Button btn) {
         if (btn == null) return;
         ViewGroup parent = (ViewGroup) btn.getParent();
         if (parent != null) parent.removeView(btn);
-        btn.setTextColor(Color.rgb(240, 234, 222));
+        if (!settingRowBtns.contains(btn)) settingRowBtns.add(btn);
+        btn.setTextColor(COL_TEXT);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        btn.setPadding(dp(16), dp(8), dp(16), dp(8));
+        btn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        int fill = (page.getChildCount() % 2 == 0) ? COL_PANEL : COL_PANEL_ALT;
         android.graphics.drawable.StateListDrawable bg =
                 new android.graphics.drawable.StateListDrawable();
         bg.addState(new int[] { -android.R.attr.state_enabled },
-                heroBg(Color.argb(120, 22, 26, 22), Color.argb(60, 190, 170, 120), 14));
-        bg.addState(new int[0],
-                heroBg(Color.argb(215, 30, 36, 28), Color.argb(110, 190, 170, 120), 14));
+                heroBg(Color.argb(120, 21, 27, 22), COL_MOSS_STROKE, 10));
+        bg.addState(new int[] { android.R.attr.state_pressed },
+                heroBg(COL_MOSS, COL_PILL_STROKE, 10));
+        bg.addState(new int[0], heroBg(fill, COL_MOSS_STROKE, 10));
         btn.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
-        lp.topMargin = dp(8);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        lp.topMargin = dp(6);
         page.addView(btn, lp);
     }
 
@@ -2864,14 +3221,23 @@ public class Launcher extends Activity {
             settingsPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             Button tab = settingsTabBtns[i];
             boolean selected = i == idx;
-            styleHeroButton(tab,
-                    selected ? Color.rgb(178, 44, 32)
-                            : Color.argb(190, 30, 36, 28),
-                    selected ? Color.rgb(255, 150, 80)
-                            : Color.argb(120, 190, 170, 120));
-            tab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            tab.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tab.setPadding(dp(18), dp(8), dp(18), dp(8));
+            // Active tab: moss fill + amber stroke (spec); inactive
+            // rows sit plain on the sidebar.
+            tab.setBackground(selected
+                    ? heroBg(COL_MOSS, Color.argb(140, 232, 163, 61), 9)
+                    : heroBg(Color.TRANSPARENT, 0, 9));
+            tab.setAllCaps(false);
+            tab.setPadding(dp(14), dp(5), dp(10), dp(5));
+            String label = getString(settingsTabLabelRes[i])
+                    + (selected ? "  ›" : "");
+            tab.setText(twoLineText(label, getString(settingsTabSubRes[i]),
+                    14f, 10f, selected ? COL_TEXT : COL_MUTED));
+        }
+        if (settingsHeaderTitle != null) {
+            settingsHeaderTitle.setText("‹  " + getString(settingsTabLabelRes[idx]));
+        }
+        if (settingsHeaderSub != null) {
+            settingsHeaderSub.setText(settingsHeaderSubRes[idx]);
         }
     }
 
