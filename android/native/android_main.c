@@ -1008,7 +1008,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
-    int async_on = (strcmp(async_mode, "off") != 0);
+    /* hp: opt-in. "gpl_async" used to force async compilation on; the device was lost three
+     * frames after a run of 380 ms presents with two compiler threads running. */
+    int async_on = (strcmp(async_mode, "async") == 0);
     int gpl_on = (strcmp(async_mode, "async") != 0);
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
     setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_on) ? "1" : "0", 1);
