@@ -6,7 +6,9 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.Process;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
@@ -56,6 +58,18 @@ public class Re7Activity extends SDLActivity {
     private long loadingStartMs;
     private File loadingProgressFile;
     private static volatile Vibrator sVibrator;
+    /* A2 thermal: policy + listener (see ThermalPolicy). Telemetry is
+     * always on (initial status + changes logged to runtime.log via
+     * nativeThermalEvent); the adaptive cap only acts when the user
+     * opted in in the Launcher (default off). appliedCap tracks what
+     * the native pacer was last told, starting at the user's cap from
+     * W64_FPS_CAP, so we never set the live override unnecessarily
+     * (that would defeat an HP_FPS_LIMIT env override). */
+    private ThermalPolicy thermalPolicy;
+    private PowerManager.OnThermalStatusChangedListener thermalListener;
+    private android.os.Handler thermalHandler;
+    private int appliedCap = -1;
+    private int lastLoggedThermalStatus = -1;
 
     @SuppressWarnings("deprecation")
     private void initVibrator() {
@@ -168,6 +182,8 @@ public class Re7Activity extends SDLActivity {
     static native String nativeGetDxvkName();
     static native void nativeSyncCaches();
     static native void nativeSetFpsCap(int cap);
+    static native void nativeThermalEvent(int status, int headroomMilli, int userCap, int effectiveCap, boolean adaptive);
+    static native void nativeMemoryEvent(int trimLevel, long availMb, long thresholdMb, boolean lowMemory);
     static native int nativeGetBootStage();
 
     @Override protected void onCreate(Bundle b) {
@@ -207,6 +223,7 @@ public class Re7Activity extends SDLActivity {
         /* Graphics preset, FPS cap, and performance tuning switches */
         String preset = (in != null && in.hasExtra("gfx_preset")) ? in.getStringExtra("gfx_preset") : prefs.getString(Launcher.PREF_PRESET, "balanced");
         int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60);
+        boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -234,6 +251,7 @@ public class Re7Activity extends SDLActivity {
 
         nativeSetenv("W64_GFX_PRESET", preset);
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
+        initThermal(fpsCap, thermalAdaptive);
         nativeSetenv("DXVK_HUD", fpsHud ? "fps" : "");
         nativeSetenv("RE2_ADRENO_TURBO", adrenoTurbo ? "1" : "0");
         nativeSetenv("W64_PROF", perfLog ? "1" : "0");
@@ -647,6 +665,132 @@ public class Re7Activity extends SDLActivity {
         return super.dispatchGenericMotionEvent(event);
     }
 
+    /* ---- A2: Android thermal status telemetry + opt-in adaptive cap ---- */
+
+    private void initThermal(int userCap, boolean adaptive) {
+        try {
+            thermalPolicy = new ThermalPolicy(adaptive, userCap);
+            /* Baseline is the policy's clamped cap, NOT the raw intent/
+             * pref value: with a raw out-of-range cap (0 = uncapped, or
+             * >240 from a stale pref) appliedCap != effectiveCap at the
+             * first onStatus() and applyThermalCap would fire a spurious
+             * nativeSetFpsCap at boot -- defeating an HP_FPS_LIMIT env
+             * override and, for 0, capping an uncapped session. With the
+             * clamped baseline the only boot-time native call is a real
+             * adaptive thermal downgrade below the user's cap. */
+            appliedCap = thermalPolicy.userCap();
+            thermalHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            /* minSdk 29 = first API with thermal status; no version gate
+             * needed for getCurrentThermalStatus/addThermalStatusListener. */
+            int initial = pm.getCurrentThermalStatus();
+            int eff = thermalPolicy.onStatus(initial, SystemClock.uptimeMillis());
+            applyThermalCap(eff);
+            /* Defer the initial telemetry line: w64_log has no file yet
+             * (SDL_main sets W64_LOGFILE and archives/unlinks the old
+             * runtime.log; opening it from here first would leave the
+             * native logger writing to an unlinked inode). +5 s is well
+             * past that setup, and re-reading policy.status() captures
+             * any change that fired in between. */
+            thermalHandler.postDelayed(() -> {
+                if (thermalPolicy != null) logThermal(thermalPolicy.status(), true);
+            }, 5000L);
+            thermalListener = status -> {
+                if (thermalPolicy == null) return;
+                int e = thermalPolicy.onStatus(status, SystemClock.uptimeMillis());
+                boolean changed = applyThermalCap(e);
+                logThermal(status, changed);
+                scheduleThermalTick();
+            };
+            pm.addThermalStatusListener(getMainExecutor(), thermalListener);
+            scheduleThermalTick();
+        } catch (Throwable t) {
+            Log.w("RE7Recomp", "initThermal failed: " + t);
+        }
+    }
+
+    /** Returns true if the native pacer cap actually changed. appliedCap
+     *  only advances after the native call succeeds, so a transient JNI
+     *  failure is retried on the next status/tick instead of being
+     *  recorded as applied. */
+    private boolean applyThermalCap(int effectiveCap) {
+        if (effectiveCap == appliedCap) return false;
+        try { nativeSetFpsCap(effectiveCap); } catch (Throwable t) {
+            Log.w("RE7Recomp", "nativeSetFpsCap(" + effectiveCap + ") failed: " + t);
+            return false;
+        }
+        appliedCap = effectiveCap;
+        return true;
+    }
+
+    private void logThermal(int status, boolean force) {
+        if (!force && status == lastLoggedThermalStatus) return;
+        lastLoggedThermalStatus = status;
+        int headroomMilli = -1;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    float h = pm.getThermalHeadroom(0);
+                    if (!Float.isNaN(h)) headroomMilli = Math.round(h * 1000f);
+                }
+            }
+        } catch (Throwable ignored) { }
+        try {
+            nativeThermalEvent(status, headroomMilli,
+                    thermalPolicy != null ? thermalPolicy.userCap() : appliedCap,
+                    thermalPolicy != null ? thermalPolicy.effectiveCap() : appliedCap,
+                    thermalPolicy != null && thermalPolicy.adaptive());
+        } catch (Throwable ignored) { }
+    }
+
+    /* The listener fires only on status changes, so a pending upgrade
+     * (sustained-cool hold in ThermalPolicy) needs a re-tick. Polls
+     * every 5 s only while an upgrade is pending; otherwise no timer. */
+    private final Runnable thermalTick = () -> {
+        if (thermalPolicy == null) return;
+        int e = thermalPolicy.onStatus(thermalPolicy.status(), SystemClock.uptimeMillis());
+        if (applyThermalCap(e)) logThermal(thermalPolicy.status(), true);
+        scheduleThermalTick();
+    };
+
+    private void scheduleThermalTick() {
+        if (thermalHandler == null || thermalPolicy == null) return;
+        thermalHandler.removeCallbacks(thermalTick);
+        if (thermalPolicy.upgradePending())
+            thermalHandler.postDelayed(thermalTick, 5000L);
+    }
+
+    /** Quick-menu cap change, routed through the thermal ceiling. */
+    public void onUserFpsCap(int cap) {
+        if (thermalPolicy == null) {
+            try { nativeSetFpsCap(cap); appliedCap = cap; } catch (Throwable ignored) { }
+            return;
+        }
+        int e = thermalPolicy.onUserCap(cap, SystemClock.uptimeMillis());
+        applyThermalCap(e);
+        logThermal(thermalPolicy.status(), true);
+        scheduleThermalTick();
+    }
+
+    /* Memory-pressure telemetry only: log the trim level + system
+     * memory state to runtime.log so a future log can prove/disprove
+     * memory pressure as a stutter cause. Deliberately no action --
+     * the JIT/DXVK caches are on disk and dropping in-memory state
+     * mid-game is unproven and risky. */
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return;
+            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            nativeMemoryEvent(level, mi.availMem >> 20, mi.threshold >> 20, mi.lowMemory);
+        } catch (Throwable ignored) { }
+    }
+
     @Override protected void onPause() {
         Vibrator v = sVibrator;
         if (v != null) { try { v.cancel(); } catch (Throwable ignored) { } }
@@ -661,6 +805,14 @@ public class Re7Activity extends SDLActivity {
             try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback); }
             catch (Throwable ignored) { }
             backCallback = null;
+        }
+        if (thermalHandler != null) thermalHandler.removeCallbacks(thermalTick);
+        if (thermalListener != null) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) pm.removeThermalStatusListener(thermalListener);
+            } catch (Throwable ignored) { }
+            thermalListener = null;
         }
         hideLoadingOverlay();
         /* Persist JIT + pipeline caches before the process is killed below;

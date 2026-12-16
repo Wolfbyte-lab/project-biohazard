@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "prefetch.h"
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -573,6 +574,34 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSetFpsCap(JNIEnv
     if (hp_set_fps_cap) hp_set_fps_cap((int)cap);
 }
 
+/* A2 telemetry sinks: Java thermal/memory events land in runtime.log
+ * (w64_log) next to [stutter]/[sys], so an exported log can correlate
+ * frame-time collapse with Android thermal status / memory pressure
+ * instead of guessing. Log-only here; any cap change already happened
+ * in Java via nativeSetFpsCap. */
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeThermalEvent(JNIEnv *env, jclass cls, jint status, jint headroom_milli, jint user_cap, jint effective_cap, jboolean adaptive)
+{
+    (void)env; (void)cls;
+    static const char *const names[] = { "none", "light", "moderate", "severe", "critical", "emergency", "shutdown" };
+    const char *name = (status >= 0 && status < 7) ? names[status] : "unknown";
+    if (headroom_milli >= 0)
+        w64_log("[thermal] status=%d(%s) headroom=%.2f adaptive=%s user_cap=%d effective_cap=%d",
+                (int)status, name, headroom_milli / 1000.0,
+                adaptive ? "on" : "off", (int)user_cap, (int)effective_cap);
+    else
+        w64_log("[thermal] status=%d(%s) headroom=n/a adaptive=%s user_cap=%d effective_cap=%d",
+                (int)status, name, adaptive ? "on" : "off",
+                (int)user_cap, (int)effective_cap);
+}
+
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeMemoryEvent(JNIEnv *env, jclass cls, jint trim_level, jlong avail_mb, jlong threshold_mb, jboolean low_memory)
+{
+    (void)env; (void)cls;
+    w64_log("[memory] trim_level=%d avail=%lld MiB threshold=%lld MiB low_memory=%s",
+            (int)trim_level, (long long)avail_mb, (long long)threshold_mb,
+            low_memory ? "yes" : "no");
+}
+
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSyncCaches(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
@@ -948,6 +977,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
+
+    /* A1: async WILLNEED warm-up of JIT/DXVK caches, pak heads and saves,
+     * overlapping kernel readahead with the Vulkan driver + DXVK load
+     * below. Detached low-priority thread, budgeted, HP_PREFETCH=0 kills
+     * it; [prefetch] log lines are the on-device proof. */
+    hp_prefetch_start();
 
     boot_stage_set(1);
     /* Load selected Vulkan driver (Auto Adreno-6xx Turnip / System / Custom user .zip/.so) BEFORE DXVK init. */

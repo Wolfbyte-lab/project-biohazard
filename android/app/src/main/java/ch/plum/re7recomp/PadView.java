@@ -585,7 +585,12 @@ public class PadView extends View {
             case 3: /* FPS cap 30 -> 40 -> 60, applied live to the pacer */
                 fpsCap = (fpsCap == 30) ? 40 : (fpsCap == 40) ? 60 : 30;
                 prefs.edit().putInt(Launcher.PREF_FPS, fpsCap).apply();
-                try { Re7Activity.nativeSetFpsCap(fpsCap); } catch (Throwable ignored) { }
+                /* Route through the activity so an opt-in thermal
+                 * ceiling (A2) still bounds a live cap raise. */
+                try {
+                    if (getContext() instanceof Re7Activity) ((Re7Activity) getContext()).onUserFpsCap(fpsCap);
+                    else Re7Activity.nativeSetFpsCap(fpsCap);
+                } catch (Throwable ignored) { }
                 break;
             case 4: /* Save JIT + pipeline caches now, with feedback */
                 try { Re7Activity.nativeSyncCaches(); } catch (Throwable ignored) { }

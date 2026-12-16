@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.zip.ZipInputStream;
 
 /**
@@ -61,7 +62,7 @@ import java.util.zip.ZipInputStream;
  * (Auto / Bundled Turnip / System / Custom .zip/.so), saves, presets, and launches the game.
  */
 public class Launcher extends Activity {
-    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5;
+    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6;
     private static final String CACHE_ZIP_NAME = "re7_mali_cache.zip";
     // Owner-uploaded ready-made Mali cache (283 MB ZIP) on Google Drive.
     private static final String CACHE_DRIVE_FILE_ID = "1jRY9UjiZwzTXjuXEOo3lFSQ8_vh1zvay";
@@ -100,14 +101,15 @@ public class Launcher extends Activity {
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 2048 (0.4.7 Mali), saved value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
+    static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
 
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
-    private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, importCacheBtn, downloadCacheBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
     private Button heroProfileBtn, heroCacheBtn, heroSettingsBtn, heroExportBtn;
@@ -342,6 +344,8 @@ public class Launcher extends Activity {
 
         boolean tbdrSafe = p.getBoolean(PREF_TBDR_SAFE, true);
         tbdrSafeBtn.setText(getString(R.string.setting_tbdr_safe, getString(tbdrSafe ? R.string.opt_on : R.string.opt_off)));
+        boolean thermalAdaptive = p.getBoolean(PREF_THERMAL_ADAPTIVE, false);
+        if (thermalBtn != null) thermalBtn.setText(getString(R.string.setting_thermal_adaptive, getString(thermalAdaptive ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "1.9.2");
         int dxvkStr = R.string.dxvk_192;
@@ -1371,6 +1375,7 @@ public class Launcher extends Activity {
           .append(" gpuprof=").append(p.getBoolean(PREF_GPU_PROF, false))
           .append(" fq=").append(p.getInt(PREF_FRAME_QUEUE, 1))
           .append(" tbdrSafe=").append(p.getBoolean(PREF_TBDR_SAFE, true))
+          .append(" thermalAdaptive=").append(p.getBoolean(PREF_THERMAL_ADAPTIVE, false))
           .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
           .append(" vram=").append(p.getString(PREF_VRAM_MB, "2048"))
@@ -1414,6 +1419,18 @@ public class Launcher extends Activity {
         }
         String preProgress = readSmallFile(new File(jitDir, "precompile_all.progress"));
         if (!preProgress.isEmpty()) sb.append("JIT Precompile All: ").append(preProgress.trim()).append('\n');
+        /* B1: last-session verdict up top, so whoever reads the exported
+         * log sees duration/worst frame windows/thermal/fatals before
+         * the megabyte tail. Bounded tail read; marked when truncated. */
+        File runtimeLog = new File(userDir(this), "runtime.log");
+        if (runtimeLog.isFile() && runtimeLog.length() > 0L) {
+            String one = LogSummary.parse(readLogTailText(runtimeLog, 1024L * 1024L)).oneLine();
+            if (!one.isEmpty()) {
+                sb.append(one);
+                if (runtimeLog.length() > 1024L * 1024L) sb.append(" [log tail]");
+                sb.append('\n');
+            }
+        }
         sb.append("=================================================\n");
     }
 
@@ -1447,6 +1464,181 @@ public class Launcher extends Activity {
         } catch (Exception e) {
             sb.append("[").append(tag).append("] read error (").append(f.getName()).append("): ").append(e.getMessage()).append('\n');
         }
+    }
+
+    /** Bounded tail of a log file as text ("" when absent/unreadable).
+     *  First partial line of a truncated tail is dropped. */
+    private String readLogTailText(File f, long maxBytes) {
+        if (!f.isFile() || f.length() <= 0L) return "";
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = f.length();
+            int cap = (int) Math.min(len, maxBytes);
+            if (len > cap) raf.seek(len - cap);
+            byte[] buf = new byte[cap];
+            raf.readFully(buf);
+            String text = new String(buf, StandardCharsets.UTF_8);
+            if (len > cap) {
+                int nl = text.indexOf('\n');
+                if (nl >= 0) text = text.substring(nl + 1);
+            }
+            return text;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /* B1: last-session summary dialog. Parses a bounded runtime.log tail
+     * on a background thread (LogSummary, pure Java); only sections the
+     * log actually recorded are shown. Read-only: no settings, caches or
+     * saves are touched. */
+    private void showSessionSummary() {
+        File logFile = new File(userDir(this), "runtime.log");
+        new Thread(() -> {
+            final long tailBytes = 4L * 1024L * 1024L;
+            LogSummary sum = LogSummary.parse(readLogTailText(logFile, tailBytes));
+            boolean truncated = logFile.isFile() && logFile.length() > tailBytes;
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String msg;
+                if (!sum.hasAnything()) {
+                    msg = getString(R.string.summary_empty);
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    if (sum.sessionMs >= 0)
+                        sb.append(getString(R.string.summary_duration, sum.sessionMs / 60000.0)).append("\n\n");
+                    if (!sum.diagLine.isEmpty()) sb.append(sum.diagLine).append("\n\n");
+                    if (sum.presents >= 0 || sum.lastFps >= 0)
+                        sb.append(getString(R.string.summary_presents, Math.max(0L, sum.presents),
+                                sum.lastFps >= 0 ? String.format(Locale.US, "%.1f", sum.lastFps) : "-")).append("\n\n");
+                    if (sum.stutterWindows > 0)
+                        sb.append(getString(R.string.summary_stutter, sum.stutterWindows,
+                                sum.worstP99Ms, sum.worstMaxMs, sum.lastP99Ms)).append("\n\n");
+                    if (sum.spikes > 0)
+                        sb.append(getString(R.string.summary_spikes, sum.spikes, sum.worstSpikeMs)).append("\n\n");
+                    if (sum.thermalMaxStatus >= 0)
+                        sb.append(getString(R.string.summary_thermal,
+                                sum.thermalMaxStatus + " (" + sum.thermalMaxName + ")",
+                                sum.thermalLastEffectiveCap,
+                                getString(sum.thermalAdaptiveSeen ? R.string.opt_on : R.string.opt_off))).append("\n\n");
+                    if (sum.memoryTrims > 0)
+                        sb.append(getString(R.string.summary_memory, sum.memoryTrims, sum.memoryLowEvents)).append("\n\n");
+                    if (sum.jitCachedFunctions >= 0)
+                        sb.append(getString(R.string.summary_jit, sum.jitCachedFunctions)).append("\n\n");
+                    if (sum.fatalMarkers > 0) {
+                        sb.append(getString(R.string.summary_fatal, sum.fatalMarkers)).append('\n');
+                        for (String ex : sum.fatalExamples) sb.append("• ").append(ex).append('\n');
+                        sb.append('\n');
+                    }
+                    if (truncated) sb.append(getString(R.string.summary_tail_note));
+                    msg = sb.toString().trim();
+                }
+                final String shown = msg;
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.summary_title)
+                        .setMessage(shown)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .setNeutralButton(R.string.summary_copy, (d, w) -> {
+                            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newPlainText("re7-session-summary", shown));
+                                status.setText(R.string.summary_copied);
+                            }
+                        })
+                        .show();
+            });
+        }, "session-summary").start();
+    }
+
+    /* B2: one-tap save backup. Zips the flat save files the Steam shim
+     * writes into saveDir (W64_SAVEDIR; see runtime/src/steam.c
+     * steam_save_path -- names are flattened, no subdirectories) to a
+     * user-picked document, so no storage permission is needed and the
+     * backup can leave the phone (Drive/USB). In-flight atomic-write
+     * ".tmp" files are skipped; ".bak" files are kept. If the fallback
+     * userDir/steam_saves also holds saves (media dir was unavailable
+     * on some earlier launch) they ride along under steam_saves/ so
+     * nothing is silently left behind. Restore = unzip into the
+     * accessible saves folder (Help shows the path). Read-only. */
+    private List<File> saveFilesIn(File dir) {
+        List<File> out = new ArrayList<>();
+        File[] list = dir != null ? dir.listFiles() : null;
+        if (list != null) {
+            java.util.Arrays.sort(list, (a, b) -> a.getName().compareTo(b.getName()));
+            for (File f : list) {
+                if (f.isFile() && !f.getName().endsWith(".tmp")) out.add(f);
+            }
+        }
+        return out;
+    }
+
+    private void backupSaves() {
+        File primary = saveDir(this);
+        File fallback = new File(userDir(this), "steam_saves");
+        boolean sameDir;
+        try { sameDir = primary.getCanonicalPath().equals(fallback.getCanonicalPath()); }
+        catch (Exception e) { sameDir = primary.equals(fallback); }
+        if (saveFilesIn(primary).isEmpty() && (sameDir || saveFilesIn(fallback).isEmpty())) {
+            status.setText(R.string.status_saves_empty);
+            return;
+        }
+        String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date());
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_TITLE, "re7-saves-" + ts + ".zip");
+        try {
+            startActivityForResult(i, EXPORT_SAVES);
+        } catch (Exception e) {
+            status.setText(getString(R.string.status_saves_backup_failed, String.valueOf(e.getMessage())));
+        }
+    }
+
+    private void writeSavesBackup(Uri uri) {
+        new Thread(() -> {
+            try {
+                File primary = saveDir(this);
+                File fallback = new File(userDir(this), "steam_saves");
+                boolean sameDir;
+                try { sameDir = primary.getCanonicalPath().equals(fallback.getCanonicalPath()); }
+                catch (Exception e) { sameDir = primary.equals(fallback); }
+                List<File> main = saveFilesIn(primary);
+                List<File> extra = sameDir ? new ArrayList<>() : saveFilesIn(fallback);
+                long total = 0;
+                for (File f : main) total += f.length();
+                for (File f : extra) total += f.length();
+                if (main.size() + extra.size() > 4096)
+                    throw new IOException("too many save files: " + (main.size() + extra.size()));
+                if (total > 1024L * 1024L * 1024L)
+                    throw new IOException("saves too large: " + (total >> 20) + " MiB");
+                int count = 0;
+                long written = 0;
+                try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (os == null) throw new IOException("openOutputStream returned null");
+                    try (ZipOutputStream zos = new ZipOutputStream(os)) {
+                        byte[] buf = new byte[65536];
+                        for (int pass = 0; pass < 2; pass++) {
+                            List<File> files = pass == 0 ? main : extra;
+                            String prefix = pass == 0 ? "" : "steam_saves/";
+                            for (File f : files) {
+                                zos.putNextEntry(new ZipEntry(prefix + f.getName()));
+                                try (FileInputStream fis = new FileInputStream(f)) {
+                                    int n;
+                                    while ((n = fis.read(buf)) > 0) { zos.write(buf, 0, n); written += n; }
+                                }
+                                zos.closeEntry();
+                                count++;
+                            }
+                        }
+                    }
+                }
+                final int c = count;
+                final long kb = Math.max(1L, (written + 1023L) / 1024L);
+                ui.post(() -> status.setText(getString(R.string.status_saves_backed_up, c, kb)));
+            } catch (Exception e) {
+                ui.post(() -> status.setText(getString(R.string.status_saves_backup_failed,
+                        String.valueOf(e.getMessage()))));
+            }
+        }, "saves-backup").start();
     }
 
     private void copyRuntimeLog() {
@@ -1830,8 +2022,15 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_TBDR_SAFE, !p.getBoolean(PREF_TBDR_SAFE, true)).apply();
             updateSettingButtons();
         });
+        thermalBtn = new Button(this);
+        thermalBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_THERMAL_ADAPTIVE, !p.getBoolean(PREF_THERMAL_ADAPTIVE, false)).apply();
+            updateSettingButtons();
+        });
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
+        settingsRow6.addView(thermalBtn, wp);
         col.addView(settingsRow6);
 
         LinearLayout settingsRow7 = new LinearLayout(this);
@@ -1944,6 +2143,19 @@ public class Launcher extends Activity {
         exportLogBtn.setOnClickListener(v -> exportRuntimeLog());
         logRow.addView(exportLogBtn, wp);
         col.addView(logRow);
+
+        LinearLayout sessionRow = new LinearLayout(this);
+        sessionRow.setOrientation(LinearLayout.HORIZONTAL);
+        sessionRow.setPadding(0, dp(6), 0, 0);
+        summaryBtn = new Button(this);
+        summaryBtn.setText(R.string.btn_session_summary);
+        summaryBtn.setOnClickListener(v -> showSessionSummary());
+        sessionRow.addView(summaryBtn, wp);
+        backupSavesBtn = new Button(this);
+        backupSavesBtn.setText(R.string.btn_backup_saves);
+        backupSavesBtn.setOnClickListener(v -> backupSaves());
+        sessionRow.addView(backupSavesBtn, wp);
+        col.addView(sessionRow);
 
         helpView = new TextView(this);
         helpView.setTextColor(Color.rgb(164, 156, 154));
@@ -2153,6 +2365,7 @@ public class Launcher extends Activity {
         importBtn.setEnabled(!busy);
         packBtn.setEnabled(!busy);
         if (importCacheBtn != null) importCacheBtn.setEnabled(!busy);
+        if (backupSavesBtn != null) backupSavesBtn.setEnabled(!busy);
         if (downloadCacheBtn != null) downloadCacheBtn.setEnabled(!busy);
         if (busy) {
             if (clearJitBtn != null) clearJitBtn.setEnabled(false);
@@ -2239,6 +2452,7 @@ public class Launcher extends Activity {
         i.putExtra("gpu_prof", p.getBoolean(PREF_GPU_PROF, false));
         i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
         i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
+        i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
         String overrideDxvk = getIntent() != null ? getIntent().getStringExtra("dxvk_ver") : null;
         i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
@@ -2300,6 +2514,10 @@ public class Launcher extends Activity {
                     ui.post(() -> status.setText(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage()))));
                 }
             }, "log-export").start();
+            return;
+        }
+        if (req == EXPORT_SAVES && res == RESULT_OK && data != null && data.getData() != null) {
+            writeSavesBackup(data.getData());
             return;
         }
         if (req == PICK_CACHE && res == RESULT_OK && data != null && data.getData() != null) {
