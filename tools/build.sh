@@ -111,6 +111,7 @@ if [ ! -f "$SRC1103/PREPARE_1103_SHA256" ] || [ "$(cat "$SRC1103/PREPARE_1103_SH
 fi
 
 echo "== 4/7 compile native Android libraries (arm64-v8a, 16-KiB aligned)"
+sh tools/build_ffmpeg.sh
 W64_LAZY_JIT=1 sh tools/build_android_so.sh
 
 echo "== 5/7 verify clean-room ELF invariants (0 lifted symbols, 16-KiB PT_LOAD)"
