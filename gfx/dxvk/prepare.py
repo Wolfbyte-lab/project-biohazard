@@ -2051,10 +2051,12 @@ replace("src/d3d11/d3d11_swapchain.cpp",
         "      {\n"
         "        static int hp_pn = 0;\n"
         "        if (hp_pn < 3) { hp_pn++;\n"
+        "          uint32_t hp_tw = 0, hp_th = 0; hp_wsi_target_size(&hp_tw, &hp_th);\n"
         "          Logger::warn(str::format(\"Present: dst \", m_imageViews.at(imageIndex)->imageInfo().extent.width, \"x\",\n"
         "                                   m_imageViews.at(imageIndex)->imageInfo().extent.height,\n"
         "                                   \" src \", m_swapImageView->imageInfo().extent.width, \"x\",\n"
-        "                                   m_swapImageView->imageInfo().extent.height, \" (hp)\"));\n"
+        "                                   m_swapImageView->imageInfo().extent.height,\n"
+        "                                   \" target \", hp_tw, \"x\", hp_th, \" backbuffer \", m_desc.Width, \"x\", m_desc.Height, \" (hp)\"));\n"
         "        }\n"
         "      }\n"
         "      m_blitter->presentImage(m_context.ptr(),\n")
@@ -2062,7 +2064,8 @@ replace("src/d3d11/d3d11_swapchain.cpp",
 replace("src/d3d11/d3d11_swapchain.cpp",
         '#include "d3d11_swapchain.h"\n',
         '#include "d3d11_swapchain.h"\n\n'
-        'extern \"C\" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h);   /* hp: gfx/dxvk/hp_wsi.cpp */\n', 1)
+        'extern \"C\" void hp_wsi_clamp_size(uint32_t* w, uint32_t* h);   /* hp: gfx/dxvk/hp_wsi.cpp */\n'
+        'extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);  /* hp: gfx/dxvk/hp_wsi.cpp */\n', 1)
 replace("src/d3d11/d3d11_swapchain.cpp",
         "    m_frameLatencyCap(pDevice->GetOptions()->maxFrameLatency) {\n"
         "    CreateFrameLatencyEvent();\n",
