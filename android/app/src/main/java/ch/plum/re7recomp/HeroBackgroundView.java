@@ -13,7 +13,6 @@ import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.SystemClock;
-import android.provider.Settings;
 import android.util.Base64;
 import android.util.Base64InputStream;
 import android.view.View;
@@ -46,9 +45,12 @@ import java.io.InputStream;
  * Cheap for a Mali-G57 launcher screen: ~30 fps cap, preallocated
  * paints/rects/tables, no allocation in onDraw, bitmap decoded
  * once sampled against the view size, stops when detached, hidden,
- * covered by the settings panel (setAnimationPaused), or when the
- * system animator duration scale is 0 (reduced motion -> one
- * static frame). Decorative only: never takes touches or focus.
+ * or covered by the settings panel (setAnimationPaused). The
+ * system animator duration scale is deliberately NOT consulted:
+ * on the owner's phone it is 0 as a performance tweak (gamer
+ * script), not an accessibility choice, and he asked for this
+ * animation explicitly — gating on it froze the backdrop.
+ * Decorative only: never takes touches or focus.
  */
 public final class HeroBackgroundView extends View {
     private static final int PARTICLES = 70;
@@ -116,7 +118,6 @@ public final class HeroBackgroundView extends View {
     private Shader groundShader;
     private boolean attached;
     private boolean paused;
-    private boolean reducedMotion;
     private long startMs;
 
     public HeroBackgroundView(Context context) {
@@ -153,14 +154,6 @@ public final class HeroBackgroundView extends View {
         leafPath.quadTo(0.58f, -0.30f, 0f, 1f);
         leafPath.quadTo(-0.58f, -0.30f, 0f, -1f);
         leafPath.close();
-        try {
-            float scale = Settings.Global.getFloat(
-                    context.getContentResolver(),
-                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
-            reducedMotion = scale == 0f;
-        } catch (Exception ignored) {
-            reducedMotion = false;
-        }
     }
 
     /** Launcher pauses the backdrop while the settings panel covers it. */
@@ -264,8 +257,7 @@ public final class HeroBackgroundView extends View {
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
-        float t = reducedMotion ? 12f
-                : (SystemClock.uptimeMillis() - startMs) / 1000f;
+        float t = (SystemClock.uptimeMillis() - startMs) / 1000f;
 
         boolean havePhoto = bitmap != null && !bitmap.isRecycled();
         if (havePhoto) {
@@ -309,7 +301,7 @@ public final class HeroBackgroundView extends View {
         // Leaves in the foreground, over the ground shade.
         drawLeaves(canvas, w, h, t);
 
-        if (attached && !paused && !reducedMotion && isShown()
+        if (attached && !paused && isShown()
                 && getWindowVisibility() == VISIBLE) {
             postInvalidateDelayed(FRAME_MS);
         }

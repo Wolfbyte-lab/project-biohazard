@@ -6,9 +6,9 @@ import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
 import android.util.Base64;
 import android.util.Base64InputStream;
+import android.util.Log;
 import android.view.Surface;
 import android.view.TextureView;
 
@@ -37,18 +37,33 @@ import java.io.OutputStream;
  *    the settings panel closed; false on panel open, onPause
  *    and before the game launches. Pausing keeps the player and
  *    the last frame; resuming continues from the saved position.
- *  - The view stays INVISIBLE (animated photo showing) until
- *    the first video frame is actually rendered; only then does
- *    it cover the photo and report isCovering(), so Launcher
- *    can stop the photo animation. Any failure (decode, prepare,
- *    playback error after one retry, surface loss) hides the
- *    view and reports not-covering, which re-enables the photo
- *    fallback. The launcher must never crash over a backdrop.
+ *  - The view is VISIBLE with alpha 0 (animated photo showing
+ *    through it) until the first video frame is actually
+ *    rendered; only then does alpha go to 1, covering the photo
+ *    and reporting isCovering() so Launcher can stop the photo
+ *    animation. It must never be INVISIBLE/GONE while attached:
+ *    an invisible TextureView may never get a surface, which
+ *    deadlocks playback before it starts. First frame is taken
+ *    from MEDIA_INFO_VIDEO_RENDERING_START, with
+ *    onSurfaceTextureUpdated (while prepared and playing) as a
+ *    fallback, since that info callback does not fire on every
+ *    device. Any failure (decode, prepare, playback error after
+ *    one retry, surface loss) drops alpha back to 0 and reports
+ *    not-covering, which re-enables the photo fallback. The
+ *    launcher must never crash over a backdrop.
  *  - Surface destruction and detach release the player and its
  *    Surface (position saved first); release() is the final
  *    teardown for onDestroy and ignores any late callbacks via
- *    a generation counter. Reduced-motion (animator scale 0)
- *    never starts the video; the static photo stays.
+ *    a generation counter. The system animator duration scale
+ *    is deliberately NOT consulted: on the owner's phone it is
+ *    0 as a performance tweak (gamer script), not an
+ *    accessibility choice, and he asked for this animation
+ *    explicitly — gating on it froze the backdrop on the photo.
+ *    Only panel-open / onPause / launch (via setWanted) pause it.
+ *  - The base64 decode starts eagerly in the constructor (not
+ *    waiting for wanted+surface) so the video can cover the
+ *    photo quickly; milestones are logged under "LauncherBg"
+ *    for logcat diagnosis, never per frame.
  *  - Silent by construction: the file has no audio track and
  *    the player volume is pinned to 0; no audio focus is taken,
  *    so the ambient piano/wind keeps sole ownership of sound.
@@ -67,10 +82,10 @@ final class LauncherVideoBackgroundView extends TextureView
             "launcher_bg.mp4.b64.part03", "launcher_bg.mp4.b64.part04"};
     private static final String CACHE_NAME = "launcher_bg_v1.mp4";
     private static final long EXPECTED_BYTES = 5524453L;
+    private static final String TAG = "LauncherBg";
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final boolean reducedMotion;
 
     private Listener listener;
     private SurfaceTexture surfaceTexture;
@@ -97,17 +112,15 @@ final class LauncherVideoBackgroundView extends TextureView
         setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setOpaque(true);
-        // Photo backdrop shows until the first frame renders.
-        setVisibility(INVISIBLE);
+        // VISIBLE at alpha 0: the photo shows through until the
+        // first frame renders, and the surface can still be
+        // created (an INVISIBLE TextureView may never get one).
+        setVisibility(VISIBLE);
+        setAlpha(0f);
         setSurfaceTextureListener(this);
-        boolean reduced = false;
-        try {
-            float scale = Settings.Global.getFloat(
-                    context.getContentResolver(),
-                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
-            reduced = scale == 0f;
-        } catch (Exception ignored) { }
-        reducedMotion = reduced;
+        // Eager decode: do not wait for wanted+surface, so the
+        // video is ready to cover the photo as soon as both land.
+        startDecode();
     }
 
     void setListener(Listener value) { listener = value; }
@@ -119,12 +132,13 @@ final class LauncherVideoBackgroundView extends TextureView
      * screen (panel closed, game not launching).
      */
     void setWanted(boolean value) {
-        if (released || reducedMotion) value = false;
+        if (released) value = false;
         if (wanted == value) {
             if (value) maybeStart();
             return;
         }
         wanted = value;
+        Log.i(TAG, "wanted " + (value ? "on" : "off"));
         if (wanted) {
             maybeStart();
         } else {
@@ -139,7 +153,7 @@ final class LauncherVideoBackgroundView extends TextureView
         savePosition();
         releasePlayer();
         setCovering(false);
-        setVisibility(INVISIBLE);
+        setAlpha(0f);
         listener = null;
     }
 
@@ -148,6 +162,9 @@ final class LauncherVideoBackgroundView extends TextureView
     @Override public void onSurfaceTextureAvailable(
             SurfaceTexture st, int width, int height) {
         surfaceTexture = st;
+        Log.i(TAG, "surface available " + width + "x" + height);
+        setVisibility(VISIBLE);
+        if (!covering) setAlpha(0f);
         applyCoverTransform();
         maybeStart();
     }
@@ -165,17 +182,36 @@ final class LauncherVideoBackgroundView extends TextureView
         releasePlayer();
         surfaceTexture = null;
         setCovering(false);
-        setVisibility(INVISIBLE);
+        setAlpha(0f);
+        Log.i(TAG, "surface destroyed");
         return true;
     }
 
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
+        // Fallback first-frame signal for devices that never send
+        // MEDIA_INFO_VIDEO_RENDERING_START. Only counts while the
+        // player is prepared and actually playing, so a stray
+        // surface update before playback cannot cover the photo
+        // with a black/empty frame. Once covering, this is a
+        // no-op check per frame (no logging, no allocation).
+        if (covering || !prepared || player == null) return;
+        try {
+            if (player.isPlaying()) onFirstFrame("surfaceUpdated");
+        } catch (Exception ignored) { }
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        setVisibility(VISIBLE);
+        if (!covering) setAlpha(0f);
+        startDecode(); // eager; single-flight / no-op when ready
+    }
 
     @Override protected void onDetachedFromWindow() {
         savePosition();
         releasePlayer();
         setCovering(false);
-        setVisibility(INVISIBLE);
+        setAlpha(0f);
         super.onDetachedFromWindow();
     }
 
@@ -188,7 +224,7 @@ final class LauncherVideoBackgroundView extends TextureView
     // ---- Playback ----
 
     private void maybeStart() {
-        if (released || reducedMotion || failed || !wanted
+        if (released || failed || !wanted
                 || surfaceTexture == null) {
             return;
         }
@@ -218,6 +254,7 @@ final class LauncherVideoBackgroundView extends TextureView
                 prepared = true;
                 videoWidth = p.getVideoWidth();
                 videoHeight = p.getVideoHeight();
+                Log.i(TAG, "prepared " + videoWidth + "x" + videoHeight);
                 applyCoverTransform();
                 if (savedPositionMs > 0) {
                     pendingSeek = true;
@@ -240,8 +277,7 @@ final class LauncherVideoBackgroundView extends TextureView
             mp.setOnInfoListener((p, what, extra) -> {
                 if (isCurrent(gen)
                         && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                    setVisibility(VISIBLE);
-                    setCovering(true);
+                    onFirstFrame("renderingStart");
                 }
                 return false;
             });
@@ -264,11 +300,14 @@ final class LauncherVideoBackgroundView extends TextureView
                 }
             });
             mp.setOnErrorListener((p, what, extra) -> {
+                Log.w(TAG, "player error what=" + what
+                        + " extra=" + extra);
                 handleError(gen);
                 return true; // handled: no completion callback
             });
             mp.prepareAsync();
         } catch (Exception e) {
+            Log.w(TAG, "createPlayer failed", e);
             handleError(gen);
         }
     }
@@ -278,6 +317,7 @@ final class LauncherVideoBackgroundView extends TextureView
         try {
             if (!player.isPlaying()) player.start();
         } catch (Exception e) {
+            Log.w(TAG, "start failed", e);
             handleError(generation);
         }
     }
@@ -301,18 +341,21 @@ final class LauncherVideoBackgroundView extends TextureView
         if (gen != generation) return;
         releasePlayer();
         setCovering(false);
-        setVisibility(INVISIBLE);
+        setAlpha(0f);
         if (released) return;
         if (!retryUsed) {
             // One retry from a fresh decode: a truncated/corrupt
             // cached MP4 must not disable the backdrop forever.
+            // Decode eagerly; its completion calls maybeStart().
+            Log.w(TAG, "retrying once from a fresh decode");
             retryUsed = true;
             decodeReady = false;
             savedPositionMs = 0;
             //noinspection ResultOfMethodCallIgnored
             cacheFile().delete();
-            maybeStart();
+            startDecode();
         } else {
+            Log.w(TAG, "giving up; photo fallback for this session");
             failed = true; // photo fallback for this session
         }
     }
@@ -347,6 +390,16 @@ final class LauncherVideoBackgroundView extends TextureView
         } catch (Exception ignored) { }
     }
 
+    /** First rendered frame: cover the photo (alpha 1 first, so
+     *  Launcher pausing the photo animation cannot flash it). */
+    private void onFirstFrame(String source) {
+        if (covering || released) return;
+        Log.i(TAG, "first frame (" + source + "); covering photo");
+        setVisibility(VISIBLE);
+        setAlpha(1f);
+        setCovering(true);
+    }
+
     private void setCovering(boolean value) {
         if (covering == value) return;
         covering = value;
@@ -377,22 +430,28 @@ final class LauncherVideoBackgroundView extends TextureView
     }
 
     private void startDecode() {
-        if (decoding) return;
+        if (decoding || decodeReady || failed || released) return;
         decoding = true;
+        Log.i(TAG, "decode start");
         new Thread(() -> {
             boolean ok = decodeParts();
             main.post(() -> {
                 decoding = false;
                 if (released) return;
                 if (ok) {
+                    Log.i(TAG, "decode ok (" + EXPECTED_BYTES + " bytes)");
                     decodeReady = true;
                     maybeStart();
                 } else if (!retryUsed) {
+                    // Eager retry too: maybeStart() would be gated
+                    // on wanted+surface and stall the second try.
+                    Log.w(TAG, "decode failed; retrying once");
                     retryUsed = true;
                     //noinspection ResultOfMethodCallIgnored
                     cacheFile().delete();
-                    maybeStart();
+                    startDecode();
                 } else {
+                    Log.w(TAG, "decode failed twice; photo fallback");
                     failed = true; // photo fallback for this session
                 }
             });
@@ -425,11 +484,13 @@ final class LauncherVideoBackgroundView extends TextureView
                 }
             }
         } catch (Exception e) {
+            Log.w(TAG, "decode io error", e);
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return false;
         }
         if (total != EXPECTED_BYTES || !tmp.renameTo(out)) {
+            Log.w(TAG, "decode size/rename mismatch: total=" + total);
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return false;
