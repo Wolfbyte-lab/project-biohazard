@@ -37,6 +37,15 @@ file(GLOB RT_SOURCES CONFIGURE_DEPENDS ${ROOT}/runtime/src/*.c)
 add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_main.c ${CMAKE_CURRENT_SOURCE_DIR}/prefetch.c ${CMAKE_CURRENT_SOURCE_DIR}/vk_driver.cpp
     ${RT_SOURCES} ${ROOT}/runtime/include/eh64.c)
 target_include_directories(main PRIVATE ${ROOT}/runtime/include ${ROOT}/runtime/src ${ROOT}/gfx ${ROOT}/third_party/stb)
+
+# Software ASF/WMV decoder: LGPL FFmpeg built by tools/build_ffmpeg.sh into build/ffmpeg-deps.
+set(HP_FFMPEG ${ROOT}/build/ffmpeg-deps/ffmpeg-android)
+if(EXISTS ${HP_FFMPEG}/lib/libavcodec.a)
+  target_compile_definitions(main PRIVATE RE2_HAVE_FFMPEG=1)
+  target_include_directories(main PRIVATE ${HP_FFMPEG}/include)
+  target_link_libraries(main PRIVATE ${HP_FFMPEG}/lib/libavformat.a ${HP_FFMPEG}/lib/libavcodec.a ${HP_FFMPEG}/lib/libavutil.a ${HP_FFMPEG}/lib/libswresample.a z)
+  message(STATUS "hp: FFmpeg software decoder linked from ${HP_FFMPEG}")
+endif()
 if(W64_LAZY_JIT)
   target_compile_definitions(main PRIVATE W64_LAZY_JIT=1)
 endif()
