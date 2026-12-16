@@ -32,7 +32,8 @@
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>
-    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · PanVK on Mali if imported)</string>
+    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · bundled PanVK faux123 on Mali)</string>
+    <string name="drv_auto_bundled">Auto (bundled PanVK faux123 rc17 on Mali · Turnip on Adreno)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warning: the custom Vulkan driver failed to load last launch; System Vulkan was used instead. Details: %1$s</string>
     <string name="drv_turnip">Bundled Turnip</string>
@@ -57,6 +58,8 @@
     <string name="setting_jit_precompile_all">Precompile Everything (.pdata): %1$s</string>
     <string name="status_jit_precompile_all_armed">Full precompile armed for next launch. It resumes across sessions on little cores and may take tens of minutes; progress is in the log/diagnostics. Tap again to cancel.</string>
     <string name="status_jit_precompile_all_cancelled">Full precompile cancelled. Already compiled functions stay in the JIT cache.</string>
+    <string name="setting_jit_precompile_wait">Wait for Full Precompile: %1$s</string>
+    <string name="status_jit_precompile_wait_armed">The game will wait for full precompilation before starting. This also turns on Precompile Everything; it may take tens of minutes, and you can enter the game at any time from the waiting screen.</string>
     <string name="setting_res_idx_fix">Resolution Index Fix: %1$s</string>
     <string name="status_clear_confirm">Tap again to clear the %1$s cache. This forces recompilation on next launch.</string>
     <string name="setting_cpu_cores">CPU Cores: %1$s</string>
@@ -130,7 +133,7 @@
     <string name="status_pack_unreadable_err">Data pack could not be read: %1$s</string>
     <string name="progress_extracting">Extracting data pack: %1$s … %2$.2f / %3$.2f GB%4$s</string>
     <string name="progress_copying">Copying %1$s … %2$.2f / %3$.2f GB%4$s</string>
-    <string name="help_text">Requires your own PC copy of Resident Evil 7: Biohazard (DirectX 11 non-RT branch; containing re7.exe and re_chunk_000.pak; approx. 13 GB).\n\nImport target (%1$s, %2$.1f GB free):\n%3$s\n\nYou can also copy the PC folder directly via USB/SD card into any external app folder listed above or OBB folder:\n%4$s\n\nAccessible saves:\n%5$s\n\nConfig overlay and JIT cache:\n%6$s</string>
+    <string name="help_text">Requires your own PC copy of Resident Evil 7: Biohazard (DirectX 11 non-RT branch; containing re7.exe and re_chunk_000.pak; approx. 13 GB).\n\nImport target (%1$s, %2$.1f GB free):\n%3$s\n\nYou can also copy the PC folder directly via USB/SD card into any external app folder listed above or OBB folder:\n%4$s\n\nAccessible saves:\n%5$s\n\nConfig overlay and JIT cache:\n%6$s\n\nAutomatic backups (saves + cache, newest 3 kept; restore manually by unzipping):\n%7$s</string>
     <string name="imp_missing_files">re7.exe and re_chunk_000.pak are missing in this folder. Select your Resident Evil 7: Biohazard PC installation folder (DX11 non-RT branch).</string>
     <string name="imp_low_space">Not enough free storage: %1$.1f GB required, %2$.1f GB free.</string>
     <string name="imp_low_space_extract">Not enough free storage to extract: %1$.1f GB required, %2$.1f GB free.</string>
@@ -191,6 +194,13 @@
     <string name="loading_jit">Precompiling JIT functions (%1$d / %2$d)…</string>
     <string name="loading_game">Starting game…</string>
     <string name="loading_elapsed">Elapsed: %1$s</string>
+    <string name="loading_wait_hint">Waiting for full precompilation before entering the game. It keeps running in the background if you enter now.</string>
+    <string name="loading_wait_detail">%1$d%% · about %2$s remaining</string>
+    <string name="loading_wait_eta_unknown">estimating…</string>
+    <string name="loading_wait_verify">Verifying compiled functions…</string>
+    <string name="loading_wait_skip">Cancel wait and enter game</string>
+    <string name="loading_wait_complete">Full precompilation complete.</string>
+    <string name="loading_wait_failed">Precompilation did not finish — entering the game anyway. It will resume next launch.</string>
     <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT Cache: %1$s</string>
@@ -204,6 +214,15 @@
     <string name="hero_cache_pdata">Cache (.pdata)</string>
     <string name="hero_advanced_settings">Settings</string>
     <string name="hero_play">▶  LAUNCH GAME</string>
+    <string name="hero_launch_now">▶ Play now</string>
+    <string name="hero_launch_now_sub">Enter now · no waiting</string>
+    <string name="hero_launch_wait">◷ Wait for compile</string>
+    <string name="hero_launch_wait_sub">Compile everything before entering</string>
+    <string name="status_launch_mode_now">Play now: the game starts right away, without waiting for full precompile. The full-compile setting is left as-is.</string>
+    <string name="status_launch_mode_wait">Wait for compile: full precompile finishes before entering (you can enter early from the waiting screen).</string>
+    <string name="status_auto_backup_done">Automatic backup saved: %1$s (%2$s). Folder is shown in Help.</string>
+    <string name="status_auto_backup_failed">Automatic backup failed: %1$s</string>
+    <string name="status_auto_backup_no_space">Automatic backup skipped: not enough free space (%1$s).</string>
     <string name="hero_close">✕ Close</string>
     <string name="settings_tab_graphics">Graphics</string>
     <string name="settings_tab_performance">Performance</string>

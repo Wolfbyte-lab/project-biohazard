@@ -29,7 +29,40 @@
 //!   so an opted-in sweep can still finish while the game is parked), and
 //!   can be cancelled via `precompile_all.cancel` in the cache dir.
 //!   Progress is logged and written to `precompile_all.progress` for the
-//!   Launcher.
+//!   Launcher. Opt-in "wait for full precompile"
+//!   (`W64_JIT_PRECOMPILE_WAIT=1` + `precompile_wait.hold` in the cache
+//!   dir, both managed by Re7Activity) holds game entry behind the
+//!   loading overlay until this sweep completes; while the hold file
+//!   exists the sweep runs at full duty on the little cores instead of
+//!   half, and removing it (user enters early) drops back to half duty
+//!   without cancelling the sweep or invalidating its checkpoint.
+//! - Ready-cache fast path: full mode first measures actual coverage of
+//!   the .pdata set in the loaded cache (`contains_quiet` per entry, on
+//!   the spawner thread). A complete embedded/imported cache therefore
+//!   records `verified=1` + `tag=complete` and spawns zero workers even
+//!   when its state file is absent, stale, or unverified -- the cache is
+//!   used directly, never re-swept. When entries are genuinely missing
+//!   the sweep queue is exactly those missing VAs (progress starts at
+//!   the covered count, ETA covers only the missing tail), not a
+//!   tail+verification re-examination of every entry. Poison protection
+//!   is preserved by persisting the in-flight claimed chunk VAs in the
+//!   state file (`claimed=`) before compiling them: a crash leaves them
+//!   skipped next session (demand fallback remains), a clean chunk
+//!   finish unclaims only its own chunk. Claimed poison skips are
+//!   carried through every later checkpoint and through the verified
+//!   done state -- never cleared there -- so a poison VA is never
+//!   re-enqueued in a later session. A verified state is trusted only
+//!   while the missing count (which already excludes claimed skips) is
+//!   accounted for exactly by recorded decode/compile/too-big failures,
+//!   with no allowance; a cache that shrank under a verified state
+//!   (replaced/truncated) re-sweeps its missing entries instead of
+//!   claiming complete with holes. Every missing-mode sweep -- fresh,
+//!   unverified resume, or stale-verified re-sweep -- seeds the
+//!   decode/compile/too-big counters at zero: the queue re-examines
+//!   every non-claimed missing entry, so it recounts those failures
+//!   itself, and carrying a previous sweep's counts forward would
+//!   stack duplicates into the accounted-missing budget and mask
+//!   real holes as complete in a later session.
 //! - Claim-ahead checkpointing means the checkpoint can run ahead of the
 //!   durable cache (claimed-but-uncompiled chunks, unpublished batches,
 //!   appends not yet synced when the process dies). Trusting it blindly
@@ -198,6 +231,10 @@ impl SweepQueue {
     fn plain(entries: usize) -> Self {
         SweepQueue { segments: [(0, entries, false), (0, 0, false)], total: entries }
     }
+    /// Legacy tail+verification queue shape, retained so checkpoint
+    /// state transitions from older builds stay covered by tests; the
+    /// spawn gate now queues missing entries only (see module doc).
+    #[allow(dead_code)]
     fn full(entries: usize, next: usize, verify_next: usize) -> Self {
         let next = next.min(entries);
         if next >= entries {
@@ -244,11 +281,18 @@ impl SweepQueue {
 }
 
 /// Persisted full-mode state (`precompile_all-<sha16>.state`).
-/// Counters are cumulative across sessions so progress totals stay
-/// meaningful after a resume; old state files without the newer keys
-/// parse with verify_next=0 / verified=false, which simply schedules
-/// one verification pass -- exactly what a pre-verification cache needs.
-#[derive(Clone, Copy, Default)]
+/// `published` / `skip_cached` are cumulative across sessions so
+/// progress totals stay meaningful after a resume; the decode /
+/// compile / too-big failure counters describe only the sweep that
+/// wrote them and are zeroed in every missing-mode sweep seed (the
+/// missing queue recounts non-claimed failures; see module doc).
+/// Old state files without the newer keys
+/// parse with verify_next=0 / verified=false / claimed empty, which
+/// simply schedules a missing-entries sweep against actual cache
+/// coverage -- exactly what a pre-verification cache needs. `claimed`
+/// holds the in-flight chunk VAs persisted before compiling them
+/// (poison protection for the missing-only queue; see module doc).
+#[derive(Clone, Default)]
 struct SweepState {
     entries: usize,
     next: usize,
@@ -258,6 +302,8 @@ struct SweepState {
     skip_cached: u64,
     decode_err: u64,
     compile_err: u64,
+    too_big: u64,
+    claimed: Vec<u64>,
 }
 
 impl SweepState {
@@ -275,14 +321,22 @@ impl SweepState {
                 "skip_cached" => st.skip_cached = v.parse().unwrap_or(0),
                 "decode_err" => st.decode_err = v.parse().unwrap_or(0),
                 "compile_err" => st.compile_err = v.parse().unwrap_or(0),
+                "too_big" => st.too_big = v.parse().unwrap_or(0),
+                "claimed" => {
+                    st.claimed = v
+                        .split(',')
+                        .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+                        .collect();
+                }
                 _ => {}
             }
         }
         st
     }
     fn body(&self) -> String {
+        let claimed: Vec<String> = self.claimed.iter().map(|va| format!("{va:x}")).collect();
         format!(
-            "entries={}\nnext={}\nverify_next={}\nverified={}\npublished={}\nskip_cached={}\ndecode_err={}\ncompile_err={}\n",
+            "entries={}\nnext={}\nverify_next={}\nverified={}\npublished={}\nskip_cached={}\ndecode_err={}\ncompile_err={}\ntoo_big={}\nclaimed={}\n",
             self.entries,
             self.next,
             self.verify_next,
@@ -291,7 +345,88 @@ impl SweepState {
             self.skip_cached,
             self.decode_err,
             self.compile_err,
+            self.too_big,
+            claimed.join(","),
         )
+    }
+}
+
+/// Split the full .pdata set into (covered_count, missing_vas) against
+/// actual loaded-cache presence, excluding claimed poison-skip VAs from
+/// the missing queue. Covered includes claimed skips: they are accounted
+/// for (demand fallback), so progress starts past them.
+fn partition_missing(
+    vas: &[u64],
+    claimed: &[u64],
+    is_present: impl Fn(u64) -> bool,
+) -> (usize, Vec<u64>) {
+    let claimed_set: std::collections::HashSet<u64> = claimed.iter().copied().collect();
+    let mut missing = Vec::new();
+    for &va in vas {
+        if !claimed_set.contains(&va) && !is_present(va) {
+            missing.push(va);
+        }
+    }
+    (vas.len() - missing.len(), missing)
+}
+
+/// Missing entries a verified state can account for: the recorded
+/// decode/compile/too-big failures of the sweep that verified. Claimed
+/// poison skips are NOT counted here -- `partition_missing` already
+/// excludes them from the missing set, so counting them again would be
+/// slack that lets real holes pass as complete. No allowance on top.
+fn accounted_missing(state: &SweepState) -> u64 {
+    state.decode_err + state.compile_err + state.too_big
+}
+
+/// Pure spawn-gate decision for full mode, extracted so the poison /
+/// stale-verified transitions are unit-testable across sessions.
+enum CompleteDecision {
+    /// Cache is complete as loaded; spawn zero workers. `Some(done)`
+    /// is the state to persist (claimed poison skips preserved);
+    /// `None` means the on-disk state already is that done state and
+    /// must not be rewritten just because claimed is non-empty.
+    Complete(Option<SweepState>),
+    /// Sweep the missing entries, seeding claimed (and the cumulative
+    /// published/skip totals) from this state. The decode / compile /
+    /// too-big counters always start zeroed -- fresh sweep, unverified
+    /// resume, and stale-verified re-sweep alike: the missing queue
+    /// contains every non-claimed failure from earlier sweeps, so this
+    /// sweep recounts them, and seeding the old counts would stack
+    /// duplicates into the accounted-missing budget and mask holes
+    /// next session. Claimed poison skips are preserved either way.
+    Sweep(SweepState),
+}
+
+fn decide_complete(state: &SweepState, entries: usize, missing_len: usize) -> CompleteDecision {
+    let complete = missing_len == 0
+        || (state.verified && (missing_len as u64) <= accounted_missing(state));
+    if complete {
+        if state.verified && state.next >= entries && state.verify_next >= entries {
+            // Already the done state. In particular a non-empty claimed
+            // set is not a reason to rewrite (and never to clear it):
+            // those VAs stay skipped forever.
+            CompleteDecision::Complete(None)
+        } else {
+            CompleteDecision::Complete(Some(SweepState {
+                entries,
+                next: entries,
+                verify_next: entries,
+                verified: true,
+                ..state.clone()
+            }))
+        }
+    } else {
+        // Zero the failure counters in EVERY missing-mode sweep seed,
+        // not just stale-verified: an unverified resume re-queues its
+        // non-claimed decode/compile/too-big failures (they are still
+        // missing), so this sweep recounts them; keeping the recorded
+        // counts would double-count them into accounted_missing slack.
+        let mut sweep = state.clone();
+        sweep.decode_err = 0;
+        sweep.compile_err = 0;
+        sweep.too_big = 0;
+        CompleteDecision::Sweep(sweep)
     }
 }
 
@@ -308,6 +443,7 @@ struct Run {
     skip_cached: AtomicU64,
     decode_err: AtomicU64,
     compile_err: AtomicU64,
+    too_big: AtomicU64,
     cpu_ms: AtomicU64,
     publish_max_us: AtomicU64,
     workers_left: AtomicUsize,
@@ -315,13 +451,25 @@ struct Run {
     start: Instant,
     cap_funcs: u64,
     manifest_name: String,
+    /// Full .pdata entry count (progress denominator). In missing-only
+    /// full mode `vas` holds only the missing subset.
     entries: usize,
     mode_all: bool,
+    missing_mode: bool,
+    /// Claimed VAs (missing mode poison protection), snapshotted into
+    /// the state file at every checkpoint: seeded with the previous
+    /// sessions' poison skips (never re-enqueued, never dropped) plus
+    /// this run's in-flight chunks, which a clean chunk finish
+    /// unclaims again.
+    inflight: Mutex<Vec<u64>>,
     resume_next: usize,
     processed: AtomicUsize,
     cache_failed: AtomicU64,
     state_path: Option<PathBuf>,
     cancel_path: Option<PathBuf>,
+    wait_hold_path: Option<PathBuf>,
+    wait_hold_cached: AtomicBool,
+    wait_hold_checked_ms: AtomicU64,
     progress_path: Option<PathBuf>,
     checkpoint_lock: Mutex<()>,
     checkpointed: AtomicUsize,
@@ -339,6 +487,18 @@ impl Run {
     }
     fn stop_requested(&self) -> bool {
         self.stop_reason.lock().unwrap().is_some()
+    }
+    fn claim_vas(&self, vas: &[u64]) {
+        if !self.missing_mode { return; }
+        let mut slot = self.inflight.lock().unwrap();
+        for &va in vas {
+            if !slot.contains(&va) { slot.push(va); }
+        }
+    }
+    fn unclaim_vas(&self, vas: &[u64]) {
+        if !self.missing_mode || vas.is_empty() { return; }
+        let mut slot = self.inflight.lock().unwrap();
+        slot.retain(|va| !vas.contains(va));
     }
     /// Persist the claim-ahead checkpoint for a virtual queue position.
     /// The rename is what a later process reads, and process death (the
@@ -358,10 +518,19 @@ impl Run {
             .max(self.checkpointed.load(Ordering::Relaxed))
             .min(self.queue.total);
         self.checkpointed.store(claimed_virtual, Ordering::Relaxed);
-        let (next, verify_next) = if verified {
-            (self.entries, self.entries)
+        let (next, verify_next, claimed) = if verified && self.missing_mode {
+            // Done state keeps the claimed poison skips: clearing them
+            // here would re-enqueue a crashing VA next session.
+            (self.entries, self.entries, self.inflight.lock().unwrap().clone())
+        } else if verified {
+            (self.entries, self.entries, Vec::new())
+        } else if self.missing_mode {
+            // Coverage is re-measured next session; only the in-flight
+            // claimed chunks must survive a crash (poison protection).
+            (0, 0, self.inflight.lock().unwrap().clone())
         } else {
-            self.queue.checkpoint_state(claimed_virtual, self.entries)
+            let (n, v) = self.queue.checkpoint_state(claimed_virtual, self.entries);
+            (n, v, Vec::new())
         };
         let body = SweepState {
             entries: self.entries,
@@ -372,6 +541,8 @@ impl Run {
             skip_cached: self.skip_cached.load(Ordering::Relaxed),
             decode_err: self.decode_err.load(Ordering::Relaxed),
             compile_err: self.compile_err.load(Ordering::Relaxed),
+            too_big: self.too_big.load(Ordering::Relaxed),
+            claimed,
         }
         .body();
         let sync = force_sync || {
@@ -426,6 +597,11 @@ impl Run {
         if !self.mode_all {
             return (done.min(self.entries), "manifest");
         }
+        if self.missing_mode {
+            // resume_next is the covered count at spawn; the queue is
+            // exactly the missing tail.
+            return ((self.resume_next + done).min(self.entries), "sweep");
+        }
         if self.queue.verify_only() || done > self.queue.first_len() {
             (self.entries, "verify")
         } else {
@@ -442,7 +618,9 @@ impl Run {
         let elapsed = self.start.elapsed().as_secs_f64();
         // ETA covers only the compile-heavy tail; verification entries
         // are mostly cheap cache hits and would inflate it several-fold.
-        let remaining_tail = if self.mode_all && !self.queue.verify_only() {
+        let remaining_tail = if self.missing_mode {
+            self.queue.total.saturating_sub(done)
+        } else if self.mode_all && !self.queue.verify_only() {
             self.queue.first_len().saturating_sub(done)
         } else if self.mode_all {
             0
@@ -467,6 +645,34 @@ impl Run {
     }
     fn cancelled(&self) -> bool {
         self.cancel_path.as_ref().map(|p| p.exists()).unwrap_or(false)
+    }
+    /// Entry is being held behind the loading overlay at the user's
+    /// request: full duty is right, the game is only presenting its
+    /// menu behind the overlay and the user is explicitly waiting.
+    fn wait_hold_active(&self) -> bool {
+        if !self.mode_all || self.wait_hold_path.is_none() {
+            return false;
+        }
+        // Workers ask every ~8 ms slice; the hold file lives on FUSE
+        // storage, so re-stat at most twice a second (release latency
+        // of half a second is invisible next to a multi-minute sweep).
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        let checked = self.wait_hold_checked_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(checked) >= 500
+            && self
+                .wait_hold_checked_ms
+                .compare_exchange(checked, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let active = self
+                .wait_hold_path
+                .as_ref()
+                .map(|p| p.exists())
+                .unwrap_or(false);
+            self.wait_hold_cached.store(active, Ordering::Relaxed);
+            return active;
+        }
+        self.wait_hold_cached.load(Ordering::Relaxed)
     }
     fn progress(&self, eng: &JitEngine, tag: &str) {
         let (processed, sweep_phase) = self.display_progress();
@@ -497,11 +703,15 @@ impl Run {
             eng.demand_lock_wait_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
             eng.demand_lock_wait_over5ms.load(Ordering::Relaxed),
             phase().presents.load(Ordering::Relaxed),
-            match current_duty() {
-                Duty::Full => "pre_present",
-                Duty::Half => "loading",
-                Duty::Parked => "parked",
-                Duty::Paused | Duty::Background => "background",
+            if self.wait_hold_active() {
+                "wait_hold"
+            } else {
+                match current_duty() {
+                    Duty::Full => "pre_present",
+                    Duty::Half => "loading",
+                    Duty::Parked => "parked",
+                    Duty::Paused | Duty::Background => "background",
+                }
             },
         );
     }
@@ -598,6 +808,7 @@ fn worker(
     let mut was_background = false;
     let mut chunk_idx = 0usize;
     let mut chunk_end = 0usize;
+    let mut claimed_chunk: Vec<u64> = Vec::new();
     let mut exhausted = false;
 
     let flush = |batch: &mut Vec<StagedFn>, batch_bytes: &mut usize| -> bool {
@@ -669,7 +880,9 @@ fn worker(
                 // forever; if Android kills the process anyway, the
                 // checkpoint + verification pass make it resumable.
                 Duty::Background
-            } else if phase().presents.load(Ordering::Relaxed) == 0 {
+            } else if phase().presents.load(Ordering::Relaxed) == 0
+                || run.wait_hold_active()
+            {
                 Duty::Full
             } else {
                 Duty::Half
@@ -735,6 +948,13 @@ fn worker(
             }
             if chunk_idx >= chunk_end {
                 const CLAIM: usize = 64;
+                // Previous chunk finished cleanly in this process:
+                // unclaim it before claiming the next, so the persisted
+                // claimed set only ever holds in-flight chunks.
+                if !claimed_chunk.is_empty() {
+                    run.unclaim_vas(&claimed_chunk);
+                    claimed_chunk.clear();
+                }
                 let start = run.next.fetch_add(CLAIM, Ordering::Relaxed);
                 if start >= run.queue.total {
                     exhausted = true;
@@ -742,9 +962,16 @@ fn worker(
                 }
                 chunk_idx = start;
                 chunk_end = (start + CLAIM).min(run.queue.total);
-                // Full mode: persist the claimed end BEFORE compiling any
-                // of it. A panic=abort lowerer crash then resumes after
-                // this chunk instead of crash-looping on the same VA.
+                if run.missing_mode {
+                    claimed_chunk = (chunk_idx..chunk_end)
+                        .map(|v| run.vas[run.queue.map(v)])
+                        .collect();
+                    run.claim_vas(&claimed_chunk);
+                }
+                // Full mode: persist the claimed end / claimed VAs BEFORE
+                // compiling any of it. A panic=abort lowerer crash then
+                // resumes after this chunk instead of crash-looping on
+                // the same VA.
                 if run.mode_all && !run.checkpoint(chunk_end) {
                     eprintln!("[jit-pre] checkpoint write failed; stopping full precompile");
                     run.request_stop("checkpoint_failed");
@@ -768,7 +995,9 @@ fn worker(
                     Err(CompileFail::Compile(_)) | Err(CompileFail::Reloc(_)) => {
                         run.compile_err.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(CompileFail::TooBig) => {}
+                    Err(CompileFail::TooBig) => {
+                        run.too_big.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             run.processed.fetch_add(1, Ordering::Relaxed);
@@ -814,6 +1043,17 @@ fn worker(
         }
     }
     let _ = flush(&mut batch, &mut batch_bytes);
+    if !claimed_chunk.is_empty() {
+        // Clean worker exit (stop/cancel/exhausted): this chunk is not
+        // poison, hand it back for the next session and persist the
+        // smaller claimed set. A process death never reaches here, so
+        // its in-flight chunk stays claimed -- the poison protection.
+        run.unclaim_vas(&claimed_chunk);
+        claimed_chunk.clear();
+        if run.missing_mode {
+            let _ = run.checkpoint(run.next.load(Ordering::Relaxed).min(run.queue.total));
+        }
+    }
     if run.workers_left.fetch_sub(1, Ordering::Relaxed) == 1 {
         // Verified-complete only when the whole queue (tail + verification
         // prefix) was examined with no stop and no cache-append failure.
@@ -940,18 +1180,27 @@ fn maybe_spawn_inner(
     let mode_all = std::env::var("W64_JIT_PRECOMPILE_ALL")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let (vas, manifest_name, cap_funcs, resume_next, state_path, queue, counters) = if mode_all {
+    let wait_hold_path = if mode_all
+        && std::env::var("W64_JIT_PRECOMPILE_WAIT")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    {
+        Some(cache_dir_path.join("precompile_wait.hold"))
+    } else {
+        None
+    };
+    let (vas, manifest_name, cap_funcs, resume_next, state_path, queue, counters, entries, missing_mode) = if mode_all {
         if cancel_path.exists() {
             eprintln!("[jit-pre] off reason=all_cancelled loaded={loaded} cancel_file={}", cancel_path.display());
             return;
         }
         // Every deduplicated .pdata start inside the executable code range.
-        // Sorted by the parser; dedup keeps the checkpoint index stable.
         let vas = pdata_vas(&pe);
         if vas.is_empty() {
             eprintln!("[jit-pre] off reason=all_no_pdata loaded={loaded}");
             return;
         }
+        let entries = vas.len();
         let state_path = cache_dir_path.join(format!("precompile_all-{pe_sha16}.state"));
         // No loaded cache = nothing to resume against: a state file left
         // behind by a cleared/replaced cache must not skip entries.
@@ -959,61 +1208,83 @@ fn maybe_spawn_inner(
         if loaded > 0 {
             if let Ok(txt) = std::fs::read_to_string(&state_path) {
                 let parsed = SweepState::parse(&txt);
-                if parsed.entries == vas.len() {
+                if parsed.entries == entries {
                     state = parsed;
                 }
             }
         }
-        let resume_next = state.next.min(vas.len());
-        let verify_next = state.verify_next.min(vas.len());
-        if resume_next >= vas.len() && (state.verified || verify_next >= vas.len()) {
-            // Tail done AND verification done (or a state written by the
-            // verified-complete path). A pre-verification state file has
-            // verified=0/verify_next=0 and falls through to one
-            // verification pass instead of claiming complete with holes.
-            if !state.verified {
-                let done = SweepState { verified: true, next: vas.len(),
-                    verify_next: vas.len(), ..state };
-                let _ = std::fs::write(&state_path, done.body());
+        // Ready-cache coverage: measure what the loaded cache actually
+        // covers instead of trusting checkpoint position. An embedded /
+        // imported cache that is already complete (or complete except
+        // recorded failures under a verified state; claimed poison
+        // skips are already excluded from missing) is used directly:
+        // verified + tag=complete, zero workers, and the wait overlay
+        // releases on the fresh progress file. Only genuinely missing
+        // entries are ever queued, and claimed poison skips are
+        // preserved in the done state, never cleared or re-enqueued.
+        let (covered, missing) = partition_missing(&vas, &state.claimed, |va| {
+            eng.nt_table.contains_quiet(va)
+        });
+        let accounted = accounted_missing(&state);
+        let state = match decide_complete(&state, entries, missing.len()) {
+            CompleteDecision::Complete(done) => {
+                if let Some(done) = done {
+                    let _ = std::fs::write(&state_path, done.body());
+                }
+                eprintln!(
+                    "[jit-pre] off reason=all_complete_cache_present entries={entries} covered={covered} missing={} claimed_skipped={} loaded={loaded} verified=1 state={} (ready cache used directly; clear JIT cache or delete state to redo)",
+                    missing.len(), state.claimed.len(), state_path.display()
+                );
+                let _ = std::fs::write(&progress_path, format!(
+                    "mode=all_pdata processed={} entries={} percent=100.0 published={} skip_cached={} decode_err={} compile_err={} cache_failed=0 eta_s=0 phase=verify tag=complete\n",
+                    entries, entries, state.published, state.skip_cached,
+                    state.decode_err, state.compile_err
+                ));
+                return;
             }
-            eprintln!(
-                "[jit-pre] off reason=all_complete entries={} loaded={loaded} verified=1 state={} (clear JIT cache or delete state to redo)",
-                vas.len(), state_path.display()
-            );
-            let _ = std::fs::write(&progress_path, format!(
-                "mode=all_pdata processed={} entries={} percent=100.0 published={} skip_cached={} decode_err={} compile_err={} cache_failed=0 eta_s=0 phase=verify tag=complete\n",
-                vas.len(), vas.len(), state.published, state.skip_cached,
-                state.decode_err, state.compile_err
-            ));
-            return;
-        }
-        let queue = SweepQueue::full(vas.len(), resume_next, verify_next);
+            CompleteDecision::Sweep(sweep) => {
+                if state.verified {
+                    // Verified state but more missing than recorded
+                    // failures account for: the cache shrank under the
+                    // state (replaced/truncated import). Re-sweep the
+                    // missing tail instead of claiming complete with
+                    // holes; decide_complete zeroed the failure
+                    // counters so this sweep recounts its own.
+                    eprintln!(
+                        "[jit-pre] verified state stale: entries={entries} covered={covered} missing={} accounted_missing={accounted}; sweeping missing only, failure counters reset",
+                        missing.len()
+                    );
+                }
+                sweep
+            }
+        };
+        let queue = SweepQueue::plain(missing.len());
         // Honest estimate from this device's own cache: current record
-        // average projected over the remaining entries, and a deliberately
+        // average projected over the missing entries, and a deliberately
         // wide little-core rate range. Progress lines refine ETA from the
         // measured rate; neither number is a promise.
         let cache_bytes = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let avg_rec = if loaded > 0 { cache_bytes / loaded as u64 } else { 2048 };
-        let remaining = vas.len().saturating_sub(resume_next);
-        let uncached_approx = vas.len().saturating_sub(loaded.min(vas.len()));
-        let projected_mib = (cache_bytes + uncached_approx as u64 * avg_rec) / (1024 * 1024);
+        let remaining = missing.len();
+        let projected_mib = (cache_bytes + remaining as u64 * avg_rec) / (1024 * 1024);
         eprintln!(
-            "[jit-pre] all estimate entries={} loaded={loaded} resume_next={resume_next} verify_next={verify_next} queue_total={} remaining_approx={remaining} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty (measured ETA in progress; verification prefix is mostly cache hits)",
-            vas.len(),
+            "[jit-pre] all estimate entries={entries} loaded={loaded} covered={covered} missing={remaining} claimed_skipped={} queue_total={} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty (measured ETA in progress; ready cache entries are not re-examined)",
+            state.claimed.len(),
             queue.total,
             cache::cache_max_bytes() / (1024 * 1024),
             remaining / 100 / 60,
             remaining / 50 / 60,
         );
-        let entries = vas.len();
         (
-            vas,
+            missing,
             format!("pdata-all-{pe_sha16}"),
             entries as u64,
-            resume_next,
+            covered,
             Some(state_path),
             queue,
             state,
+            entries,
+            true,
         )
     } else {
         let Some((manifest_path, vas)) = cache::stale_manifest(
@@ -1051,9 +1322,9 @@ fn maybe_spawn_inner(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| manifest_path.display().to_string());
         let queue = SweepQueue::plain(vas.len());
-        (vas, manifest_name, cap_funcs, 0, None, queue, SweepState::default())
+        let entries = vas.len();
+        (vas, manifest_name, cap_funcs, 0, None, queue, SweepState::default(), entries, false)
     };
-    let entries = vas.len();
     let run = Arc::new(Run {
         vas,
         next: AtomicUsize::new(0),
@@ -1063,6 +1334,7 @@ fn maybe_spawn_inner(
         skip_cached: AtomicU64::new(counters.skip_cached),
         decode_err: AtomicU64::new(counters.decode_err),
         compile_err: AtomicU64::new(counters.compile_err),
+        too_big: AtomicU64::new(counters.too_big),
         cpu_ms: AtomicU64::new(0),
         publish_max_us: AtomicU64::new(0),
         workers_left: AtomicUsize::new(threads),
@@ -1072,11 +1344,19 @@ fn maybe_spawn_inner(
         manifest_name,
         entries,
         mode_all,
+        missing_mode,
+        // Seed with prior sessions' claimed poison skips so every
+        // checkpoint of this run (including the verified done state)
+        // keeps them; only this run's own clean chunks unclaim.
+        inflight: Mutex::new(counters.claimed.clone()),
         resume_next,
         processed: AtomicUsize::new(0),
         cache_failed: AtomicU64::new(0),
         state_path,
         cancel_path: if mode_all { Some(cancel_path) } else { None },
+        wait_hold_path,
+        wait_hold_cached: AtomicBool::new(false),
+        wait_hold_checked_ms: AtomicU64::new(0),
         progress_path: Some(progress_path),
         checkpoint_lock: Mutex::new(()),
         checkpointed: AtomicUsize::new(0),
@@ -1182,5 +1462,217 @@ mod tests {
         assert_eq!(rt.next, 270_706);
         assert_eq!(rt.verify_next, 270_706);
         assert_eq!(rt.published, 19_649);
+        assert!(rt.claimed.is_empty());
+    }
+
+    #[test]
+    fn sweep_state_claimed_and_too_big_roundtrip() {
+        let st = SweepState {
+            entries: 270_706,
+            too_big: 41,
+            claimed: vec![0x14000_1000, 0x14000_2000],
+            ..Default::default()
+        };
+        let rt = SweepState::parse(&st.body());
+        assert_eq!(rt.too_big, 41);
+        assert_eq!(rt.claimed, vec![0x14000_1000, 0x14000_2000]);
+    }
+
+    #[test]
+    fn partition_missing_ready_cache_and_claimed_skips() {
+        let vas = vec![0x1000, 0x2000, 0x3000, 0x4000];
+        // Complete ready cache: nothing queued, whatever the state file.
+        let (covered, missing) = partition_missing(&vas, &[], |_| true);
+        assert_eq!(covered, 4);
+        assert!(missing.is_empty());
+        // Partial cache: only genuinely missing VAs queue; a claimed
+        // poison-skip counts as covered and is not re-queued.
+        let (covered, missing) =
+            partition_missing(&vas, &[0x3000], |va| va == 0x1000 || va == 0x4000);
+        assert_eq!(covered, 3);
+        assert_eq!(missing, vec![0x2000]);
+        // Cold cache: everything queues.
+        let (covered, missing) = partition_missing(&vas, &[], |_| false);
+        assert_eq!(covered, 0);
+        assert_eq!(missing, vas);
+    }
+
+    #[test]
+    fn poison_claimed_survives_done_state_across_sessions() {
+        // Session 1 died mid-chunk: the poison VA is claimed, every
+        // other entry is already in the ready cache.
+        let vas = vec![0x1000, 0x2000, 0x3000];
+        let crashed = SweepState {
+            entries: 3,
+            claimed: vec![0x2000],
+            ..Default::default()
+        };
+        let (_, missing) = partition_missing(&vas, &crashed.claimed, |va| va != 0x2000);
+        assert!(missing.is_empty(), "poison VA must not re-enqueue");
+        let done = match decide_complete(&crashed, 3, missing.len()) {
+            CompleteDecision::Complete(Some(done)) => done,
+            _ => panic!("expected complete with a done state to persist"),
+        };
+        assert!(done.verified);
+        assert_eq!(done.claimed, vec![0x2000], "done state preserves claimed");
+
+        // Session 2 reads that done state back: still complete, no
+        // rewrite triggered by the non-empty claimed set, poison VA
+        // still excluded from the queue.
+        let reread = SweepState::parse(&done.body());
+        let (_, missing) = partition_missing(&vas, &reread.claimed, |va| va != 0x2000);
+        assert!(missing.is_empty());
+        match decide_complete(&reread, 3, missing.len()) {
+            CompleteDecision::Complete(None) => {}
+            _ => panic!("done state with claimed must not be rewritten"),
+        }
+        assert_eq!(reread.claimed, vec![0x2000]);
+    }
+
+    #[test]
+    fn poison_claimed_survives_a_sweep_then_done() {
+        // Claimed poison plus genuinely missing entries: sweep only the
+        // missing ones, claimed carried into the sweep seed (and from
+        // there into every checkpoint / the verified done state).
+        let state = SweepState {
+            entries: 4,
+            claimed: vec![0x2000],
+            ..Default::default()
+        };
+        let sweep = match decide_complete(&state, 4, 2) {
+            CompleteDecision::Sweep(sweep) => sweep,
+            _ => panic!("expected sweep"),
+        };
+        assert_eq!(sweep.claimed, vec![0x2000]);
+        // Unverified resume zeroes the failure counters (the missing
+        // queue recounts non-claimed failures); only the cumulative
+        // published/skip totals and claimed carry over.
+        let state = SweepState {
+            published: 7,
+            skip_cached: 3,
+            decode_err: 5,
+            compile_err: 4,
+            too_big: 2,
+            ..state.clone()
+        };
+        match decide_complete(&state, 4, 2) {
+            CompleteDecision::Sweep(sweep) => {
+                assert_eq!(sweep.decode_err, 0);
+                assert_eq!(sweep.compile_err, 0);
+                assert_eq!(sweep.too_big, 0);
+                assert_eq!(sweep.published, 7);
+                assert_eq!(sweep.skip_cached, 3);
+                assert_eq!(sweep.claimed, vec![0x2000]);
+            }
+            _ => panic!("expected sweep"),
+        }
+    }
+
+    #[test]
+    fn unverified_resume_recounts_failures_without_accounted_slack() {
+        // Session 1 was interrupted unverified after recording 4
+        // failures (2 decode + 1 compile + 1 too-big). Those VAs are
+        // not claimed, so they are still missing and re-queued on
+        // resume, alongside entries never reached: missing=10.
+        let interrupted = SweepState {
+            entries: 100,
+            verified: false,
+            decode_err: 2,
+            compile_err: 1,
+            too_big: 1,
+            claimed: vec![0x2000],
+            ..Default::default()
+        };
+        let seed = match decide_complete(&interrupted, 100, 10) {
+            CompleteDecision::Sweep(seed) => seed,
+            _ => panic!("expected resume sweep"),
+        };
+        // The seed carries no accounted budget at all: this sweep
+        // recounts the 4 failures itself. Repeated interrupted
+        // resumes likewise never stack.
+        assert_eq!(accounted_missing(&seed), 0);
+        assert_eq!(seed.claimed, vec![0x2000]);
+        for _ in 0..3 {
+            match decide_complete(&interrupted, 100, 10) {
+                CompleteDecision::Sweep(seed) => assert_eq!(accounted_missing(&seed), 0),
+                _ => panic!("expected resume sweep"),
+            }
+        }
+
+        // Session 2 finishes the queue, recounting exactly those 4
+        // failures once (seed 0 + recount), and verifies. Had the
+        // seed kept session 1's counts, the done state would record
+        // 8 accounted for 4 real failures -- 4 of slack.
+        let done = SweepState {
+            entries: 100,
+            next: 100,
+            verify_next: 100,
+            verified: true,
+            decode_err: seed.decode_err + 2,
+            compile_err: seed.compile_err + 1,
+            too_big: seed.too_big + 1,
+            claimed: seed.claimed.clone(),
+            ..Default::default()
+        };
+        assert_eq!(accounted_missing(&done), 4);
+        // Missing exactly the 4 recounted failures: complete.
+        match decide_complete(&done, 100, 4) {
+            CompleteDecision::Complete(None) => {}
+            _ => panic!("expected complete at exactly the recounted failures"),
+        }
+        // One extra hole (e.g. the cache shrank by one): no slack
+        // from the unverified resume may absorb it -- re-sweep.
+        match decide_complete(&done, 100, 5) {
+            CompleteDecision::Sweep(sweep) => {
+                assert_eq!(accounted_missing(&sweep), 0);
+                assert_eq!(sweep.claimed, vec![0x2000]);
+            }
+            _ => panic!("extra hole must not pass on stacked failure counters"),
+        }
+    }
+
+    #[test]
+    fn verified_complete_has_no_allowance_and_stale_resets_counters() {
+        let verified = SweepState {
+            entries: 100,
+            next: 100,
+            verify_next: 100,
+            verified: true,
+            decode_err: 1,
+            compile_err: 1,
+            too_big: 1,
+            claimed: vec![0x2000, 0x3000],
+            ..Default::default()
+        };
+        // Missing exactly the 3 recorded failures: complete, claimed
+        // preserved, no rewrite.
+        match decide_complete(&verified, 100, 3) {
+            CompleteDecision::Complete(None) => {}
+            _ => panic!("expected complete without rewrite"),
+        }
+        // One hole beyond the recorded failures: stale, re-sweep with
+        // failure counters zeroed (claimed is not slack either: it is
+        // already excluded from missing, so it adds no budget).
+        match decide_complete(&verified, 100, 4) {
+            CompleteDecision::Sweep(sweep) => {
+                assert_eq!(sweep.decode_err, 0);
+                assert_eq!(sweep.compile_err, 0);
+                assert_eq!(sweep.too_big, 0);
+                assert_eq!(sweep.claimed, vec![0x2000, 0x3000]);
+            }
+            _ => panic!("expected stale re-sweep"),
+        }
+        // Claimed alone gives no budget: verified, no failures, one
+        // real hole -> sweep.
+        let no_failures = SweepState {
+            decode_err: 0,
+            compile_err: 0,
+            too_big: 0,
+            ..verified.clone()
+        };
+        match decide_complete(&no_failures, 100, 1) {
+            CompleteDecision::Sweep(_) => {}
+            _ => panic!("claimed must not account for a real hole"),
+        }
     }
 }

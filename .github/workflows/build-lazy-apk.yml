@@ -146,7 +146,12 @@ jobs:
           if ! unzip -l "$APK" | grep -q "assets/re7_mali_cache.zip"; then
             echo "ERROR: APK is missing assets/re7_mali_cache.zip (integrated cache)" >&2; exit 1
           fi
-          echo "APK native libs + integrated cache check PASS"
+          # Bundled PanVK faux123 rc17 default driver (base64 asset parts,
+          # extracted at runtime): refuse an APK silently missing a part.
+          for part in 01 02 03 04 05; do
+            unzip -l "$APK" | grep -q "assets/panvk_rc17.adpkg.zip.b64.part$part" || { echo "ERROR: APK is missing assets/panvk_rc17.adpkg.zip.b64.part$part (bundled PanVK)" >&2; exit 1; }
+          done
+          echo "APK native libs + integrated cache + bundled PanVK check PASS"
 
       - name: Upload Lazy JIT APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

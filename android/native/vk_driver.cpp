@@ -2,7 +2,13 @@
 // Supports:
 //   - RE2_VK_DRIVER=auto   : Auto-select bundled Mesa Turnip ONLY on Adreno 6xx; System Vulkan on
 //                            Adreno 7xx/8xx; on Mali/Immortalis/Xclipse (ARM vendor 0x13B5) auto-pick
-//                            an installed custom driver (PanVK preferred) when one exists, else System.
+//                            an installed custom driver (PanVK preferred) when one exists, else the
+//                            bundled PanVK faux123 default when the launcher offers one
+//                            (RE2_VK_BUNDLED_PANVK_DIR/LIB/NAME, extracted from APK assets),
+//                            else System. The launcher offers the bundled driver on every auto
+//                            launch, so the Mali chain is imported > bundled > System: an
+//                            imported driver that fails to load/probe falls through to the
+//                            bundled driver before System. Explicit selections never reach it.
 //   - RE2_VK_DRIVER=turnip : Force bundled Mesa Turnip (libvulkan_turnip.so).
 //   - RE2_VK_DRIVER=system : Force stock System Vulkan driver.
 //   - RE2_VK_DRIVERS_DIR   : Directory with installed custom drivers (filesDir/drivers); used by
@@ -424,6 +430,13 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
     bool isCustom = (extDir && *extDir && extLib && *extLib);
     std::string customName = (extName && *extName) ? extName : "";
     bool maliAutoPick = false;
+    bool bundledPanVk = false;
+    /* Bundled fallback candidate (auto + Mali + imported primary): if
+     * the imported driver fails to load/probe, try this before System. */
+    std::string fbDir, fbLib, fbName;
+    bool haveBundledFallback = false;
+    bool bundledFallbackUsed = false;
+    std::string importedFailureReason;
 
     if (isCustom) {
         drvDir = extDir;
@@ -440,6 +453,14 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
          * game, so in auto mode use an installed custom driver (PanVK preferred) when
          * one exists. Explicit "turnip"/"system" modes are never overridden. */
         if (std::strcmp(mode, "auto") == 0 && vendorId == 0x13B5) {
+            /* Bundled PanVK faux123, offered by the launcher on every
+             * auto launch: primary with no imported driver, fallback
+             * when an imported driver fails to load/probe. */
+            const char* bDir = std::getenv("RE2_VK_BUNDLED_PANVK_DIR");
+            const char* bLib = std::getenv("RE2_VK_BUNDLED_PANVK_LIB");
+            const char* bName = std::getenv("RE2_VK_BUNDLED_PANVK_NAME");
+            bool haveBundled = bDir && *bDir && bLib && *bLib
+                && access((std::string(bDir) + "/" + bLib).c_str(), R_OK) == 0;
             const char* drvRoot = std::getenv("RE2_VK_DRIVERS_DIR");
             std::string fDir, fLib, fName;
             if (findInstalledCustomDriver(drvRoot, &fDir, &fLib, &fName)) {
@@ -450,6 +471,23 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 maliAutoPick = true;
                 __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
                     "Mali auto-pick: custom driver '%s' (%s)", fName.c_str(), fLib.c_str());
+                if (haveBundled
+                    && std::string(bDir) + "/" + bLib != fDir + "/" + fLib) {
+                    fbDir = bDir;
+                    fbLib = bLib;
+                    fbName = (bName && *bName) ? bName : "PanVK faux123 (bundled)";
+                    haveBundledFallback = true;
+                }
+            } else if (haveBundled) {
+                drvDir = bDir;
+                drvLib = bLib;
+                customName = (bName && *bName) ? bName : "PanVK faux123 (bundled)";
+                isCustom = true;
+                maliAutoPick = true;
+                bundledPanVk = true;
+                __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                    "Mali auto-pick: bundled PanVK default '%s' (%s, no imported driver)",
+                    customName.c_str(), bLib);
             }
         }
         if (!isCustom) {
@@ -506,35 +544,62 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
     uint32_t devApiVersion = 0;
     bool devHasGpl = false;
     bool probed = false;
-    const int attempts = isCustom ? 2 : 1;
-    for (int attempt = 0; attempt < attempts && !probed; ++attempt) {
-        if (attempt == 0) {
-            h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
-                tempDir && *tempDir ? tempDir : nullptr, hooks.c_str(), drvDir.c_str(), drvLib.c_str(), nullptr, nullptr);
-        } else {
-            /* ICD fallback: adrenotools returned a handle but it did not resolve/probe
-             * (or returned null). Try the imported library directly before giving up. */
-            std::string fullPath = drvDir + drvLib;
-            h = dlopen(fullPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!h) {
-                const char* err = dlerror();
-                __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
-                    "Vulkan driver: direct dlopen fallback failed for %s: %s",
-                    fullPath.c_str(), err ? err : "unknown error");
+    /* Load+probe the current drvDir/drvLib candidate: adrenotools
+     * first, then (custom drivers only) a direct dlopen ICD fallback. */
+    auto tryLoadCandidate = [&]() -> bool {
+        const int attempts = isCustom ? 2 : 1;
+        for (int attempt = 0; attempt < attempts; ++attempt) {
+            if (attempt == 0) {
+                h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+                    tempDir && *tempDir ? tempDir : nullptr, hooks.c_str(), drvDir.c_str(), drvLib.c_str(), nullptr, nullptr);
+            } else {
+                /* ICD fallback: adrenotools returned a handle but it did not resolve/probe
+                 * (or returned null). Try the library directly before giving up. */
+                std::string fullPath = drvDir + drvLib;
+                h = dlopen(fullPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (!h) {
+                    const char* err = dlerror();
+                    __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+                        "Vulkan driver: direct dlopen fallback failed for %s: %s",
+                        fullPath.c_str(), err ? err : "unknown error");
+                }
             }
-        }
-        if (!h) continue;
-        fn = resolveGipa(h);
-        devName.clear();
-        if (fn && probeVulkanDriverHasAdapter(fn, &devName, &devApiVersion, &devHasGpl)) {
-            probed = true;
-        } else {
+            if (!h) continue;
+            fn = resolveGipa(h);
+            devName.clear();
+            devApiVersion = 0;
+            devHasGpl = false;
+            if (fn && probeVulkanDriverHasAdapter(fn, &devName, &devApiVersion, &devHasGpl)) {
+                return true;
+            }
             __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
                 "Vulkan driver: attempt %d for %s did not resolve/probe an adapter", attempt, drvLib.c_str());
             dlclose(h);
             h = nullptr;
             fn = nullptr;
         }
+        return false;
+    };
+    probed = tryLoadCandidate();
+    if (!probed && haveBundledFallback) {
+        /* Imported > bundled > System: the imported auto-pick failed
+         * to load/probe, so try the bundled PanVK before System. The
+         * failure marker is written either way (below) so the user
+         * still learns their imported driver is broken. */
+        importedFailureReason = "custom driver '"
+            + (customName.empty() ? drvLib : customName)
+            + "' failed to load/probe via adrenotools and direct ICD fallback (gpu='"
+            + detectedGpu + "')";
+        __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+            "Mali auto-pick: imported driver '%s' failed probe; trying bundled PanVK '%s' before System",
+            customName.c_str(), fbName.c_str());
+        drvDir = fbDir;
+        if (!drvDir.empty() && drvDir.back() != '/') drvDir += '/';
+        drvLib = fbLib;
+        customName = fbName;
+        bundledPanVk = true;
+        bundledFallbackUsed = true;
+        probed = tryLoadCandidate();
     }
 
     if (probed) {
@@ -567,7 +632,17 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         }
         if (isCustom) {
             std::string full = drvDir + drvLib;
-            if (maliAutoPick) {
+            if (bundledFallbackUsed) {
+                noteCustomDriverFailure(tempDir, importedFailureReason
+                    + "; using bundled PanVK fallback");
+                setSummary("Vulkan driver: Bundled '%s' (fallback after imported probe failure, %s, gpu='%s')",
+                    customName.empty() ? drvLib.c_str() : customName.c_str(),
+                    full.c_str(), detectedGpu.c_str());
+            } else if (bundledPanVk) {
+                setSummary("Vulkan driver: Bundled '%s' (Mali auto-pick default, %s, gpu='%s')",
+                    customName.empty() ? drvLib.c_str() : customName.c_str(),
+                    full.c_str(), detectedGpu.c_str());
+            } else if (maliAutoPick) {
                 setSummary("Vulkan driver: Custom '%s' (Mali auto-pick, %s, gpu='%s')",
                     customName.empty() ? drvLib.c_str() : customName.c_str(),
                     full.c_str(), detectedGpu.c_str());
@@ -581,8 +656,11 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 devName.empty() ? drvLib.c_str() : devName.c_str(), detectedGpu.c_str());
         }
     } else if (isCustom) {
-        std::string reason = "custom driver '" + (customName.empty() ? drvLib : customName) +
+        std::string reason = std::string(bundledPanVk ? "bundled driver '" : "custom driver '")
+            + (customName.empty() ? drvLib : customName) +
             "' failed to load/probe via adrenotools and direct ICD fallback (gpu='" + detectedGpu + "')";
+        if (bundledFallbackUsed)
+            reason = importedFailureReason + "; bundled fallback also failed: " + reason;
         noteCustomDriverFailure(tempDir, reason);
         probeSystemDriverPreflight();
         setSummary("Vulkan driver: CUSTOM DRIVER FAILED, using System (%s, gpu='%s')", drvLib.c_str(), detectedGpu.c_str());

@@ -20,6 +20,7 @@ import android.view.MotionEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
@@ -61,6 +62,37 @@ public class Re7Activity extends SDLActivity {
     private android.os.Handler loadingHandler;
     private long loadingStartMs;
     private File loadingProgressFile;
+    /* Opt-in "wait for full precompile" (default off): the loading
+     * overlay stays up after the first present until the .pdata sweep
+     * reports tag=complete in precompile_all.progress, the user taps
+     * "cancel wait and enter game" (sweep keeps running in the
+     * background at its normal half duty), the sweep ends incomplete
+     * (tag=end), or progress stalls past the safety limits below --
+     * never a soft-lock. The game itself boots normally behind the
+     * overlay; only entry (seeing/touching it) is held. While held,
+     * precompile_wait.hold exists in jit_cache and the native sweep
+     * runs at full duty on the little cores instead of half. */
+    /* Initial grace is armed only once boot reaches stage >= 3 (game
+     * entry running: Vulkan/DXVK load, executable mapping and the JIT
+     * cache load -- inside which the sweep is spawned -- are done), so
+     * a slow cache load cannot consume the window meant for the sweep
+     * itself to start reporting. Stage 100 (first present) also arms
+     * it via the same >= 3 test if polls skip stage 3. */
+    private static final long WAIT_INITIAL_GRACE_MS = 180_000L;
+    private static final long WAIT_STALL_MS = 120_000L;
+    private boolean waitForPrecompile;
+    private boolean waitReleased;
+    private boolean activityResumed;
+    private int lastBootStage;
+    private long waitStartMs;
+    private long waitStartWallMs;
+    private long waitLastProgressChangeMs;
+    private long waitLastProgressMtime;
+    private long waitLastProcessed = -1;
+    private boolean waitSawFreshProgress;
+    private File waitHoldFile;
+    private TextView loadingWaitDetail;
+    private Button loadingWaitSkipBtn;
     private static volatile Vibrator sVibrator;
     /* A2 thermal: policy + listener (see ThermalPolicy). Telemetry is
      * always on (initial status + changes logged to runtime.log via
@@ -239,6 +271,12 @@ public class Re7Activity extends SDLActivity {
         boolean jitCompat = (in != null && in.hasExtra("jit_compat")) ? in.getBooleanExtra("jit_compat", false) : prefs.getBoolean(Launcher.PREF_JIT_COMPAT, false);
         boolean jitPrecompile = (in != null && in.hasExtra("jit_precompile")) ? in.getBooleanExtra("jit_precompile", true) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE, true);
         boolean jitPrecompileAll = (in != null && in.hasExtra("jit_precompile_all")) ? in.getBooleanExtra("jit_precompile_all", false) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, false);
+        boolean jitPrecompileWait = (in != null && in.hasExtra("jit_precompile_wait")) ? in.getBooleanExtra("jit_precompile_wait", false) : prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_WAIT, false);
+        // Waiting implies the full .pdata sweep; JIT Compat forces all
+        // precompilation off, so the wait cannot be honored there and
+        // the game simply starts (with a warning toast, never a hold).
+        boolean waitRequested = jitPrecompileWait && !jitCompat;
+        if (waitRequested) jitPrecompileAll = true;
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
         String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "2");
@@ -253,6 +291,8 @@ public class Re7Activity extends SDLActivity {
         int rumbleMode = (in != null && in.hasExtra("rumble_mode")) ? in.getIntExtra("rumble_mode", 3) : prefs.getInt(Launcher.PREF_RUMBLE, 3);
         float mouseSens = (in != null && in.hasExtra("mouse_sens")) ? in.getFloatExtra("mouse_sens", 1.0f) : prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
 
+        boolean waitEffective = configurePrecompileWait(waitRequested,
+                jitPrecompileWait && jitCompat);
         nativeSetenv("W64_GFX_PRESET", preset);
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         initThermal(fpsCap, thermalAdaptive);
@@ -267,6 +307,7 @@ public class Re7Activity extends SDLActivity {
         // Explicit full .pdata sweep: resumable, little cores, progress/cancel
         // files in jit_cache. Cache cap raised only for this opt-in mode.
         nativeSetenv("W64_JIT_PRECOMPILE_ALL", (jitPrecompileAll && !jitCompat) ? "1" : "0");
+        nativeSetenv("W64_JIT_PRECOMPILE_WAIT", waitEffective ? "1" : "0");
         nativeSetenv("W64_JIT_CACHE_MAX_MB", (jitPrecompileAll && !jitCompat) ? "1024" : "256");
         nativeSetenv("HP_RES_IDX_FIX", resIdxFix ? "1" : "0");
         nativeSetenv("HP_STUTTER", "1");
@@ -321,24 +362,50 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("RE2_MESA_CACHE_DIR", mesaCache.getAbsolutePath());
         nativeSetenv("RE2_VK_DRIVERS_DIR", VulkanDriverManager.driversRoot(this).getAbsolutePath());
         String vkMode = (in != null && in.hasExtra("vk_driver")) ? in.getStringExtra("vk_driver") : null;
+        String effectiveVkMode;
         if ("custom".equals(vkMode)) {
+            effectiveVkMode = "custom";
             nativeSetenv("RE2_VK_DRIVER", "custom");
             nativeSetenv("RE2_VK_DRIVER_DIR", in.getStringExtra("vk_dir"));
             nativeSetenv("RE2_VK_DRIVER_LIB", in.getStringExtra("vk_lib"));
             nativeSetenv("RE2_VK_DRIVER_NAME", in.getStringExtra("vk_name"));
         } else if (vkMode != null) {
+            effectiveVkMode = vkMode;
             nativeSetenv("RE2_VK_DRIVER", vkMode);
         } else {
             VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, prefs);
             if (cd != null) {
+                effectiveVkMode = "custom";
                 nativeSetenv("RE2_VK_DRIVER", "custom");
                 nativeSetenv("RE2_VK_DRIVER_DIR", cd.dirPath);
                 nativeSetenv("RE2_VK_DRIVER_LIB", cd.libName);
                 nativeSetenv("RE2_VK_DRIVER_NAME", cd.name);
             } else {
-                nativeSetenv("RE2_VK_DRIVER", prefs.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+                effectiveVkMode = prefs.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+                nativeSetenv("RE2_VK_DRIVER", effectiveVkMode);
             }
         }
+        /* Bundled PanVK default: offered to native code in every auto
+         * launch, imported driver or not. The native chain on Mali is
+         * imported > bundled > System: an imported driver is tried
+         * first, and only its load/probe failure falls through to the
+         * bundled driver before System. Explicit system/turnip/custom
+         * selections never reach it. A stale custom:<id> whose driver
+         * was deleted normalizes to auto here instead of falling
+         * through to System on Mali. Native still gates the bundled
+         * driver to ARM/Mali vendor GPUs. */
+        if (!"auto".equals(effectiveVkMode) && !"system".equals(effectiveVkMode)
+                && !"turnip".equals(effectiveVkMode) && !"custom".equals(effectiveVkMode)) {
+            effectiveVkMode = "auto";
+            nativeSetenv("RE2_VK_DRIVER", "auto");
+        }
+        VulkanDriverManager.CustomDriver bundled = null;
+        if ("auto".equals(effectiveVkMode)) {
+            bundled = VulkanDriverManager.ensureBundledPanVk(this);
+        }
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_DIR", bundled != null ? bundled.dirPath : "");
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_LIB", bundled != null ? bundled.libName : "");
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_NAME", bundled != null ? bundled.name : "");
 
         /* Internal render resolution scaling + optional letterboxed aspect ratio (Full / 16:9 / 16:10 / 4:3) */
         String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "720");
@@ -450,14 +517,129 @@ public class Re7Activity extends SDLActivity {
         loadingHandler.postDelayed(this::pollLoadingOverlay, 250);
     }
 
-    private void pollLoadingOverlay() {
-        if (loadingOverlay == null) return;
-        int stage = 0;
-        try { stage = nativeGetBootStage(); } catch (Throwable ignored) { }
-        if (stage >= 100) { hideLoadingOverlay(); return; }
-        long elapsedS = (android.os.SystemClock.uptimeMillis() - loadingStartMs) / 1000;
-        loadingElapsed.setText(getString(R.string.loading_elapsed,
-                String.format(java.util.Locale.US, "%d:%02d", elapsedS / 60, elapsedS % 60)));
+    private boolean waitActive() {
+        return waitForPrecompile && !waitReleased;
+    }
+
+    /* Arm (or clean up after) the opt-in precompile wait. Returns true
+     * only when the overlay will actually hold entry; every failure
+     * path returns false and the game starts normally. */
+    private boolean configurePrecompileWait(boolean wait, boolean compatBlocked) {
+        try {
+            waitHoldFile = new File(Launcher.jitCacheDir(this), "precompile_wait.hold");
+        } catch (Throwable ignored) {
+            waitHoldFile = null;
+        }
+        if (!wait) {
+            deleteWaitHoldFile();
+            if (compatBlocked) {
+                Log.w("RE7Recomp", "[wait] requested but JIT Compat forces precompile off; entering game");
+                Toast.makeText(this, R.string.loading_wait_failed, Toast.LENGTH_LONG).show();
+            }
+            return false;
+        }
+        if (loadingOverlay == null) {
+            Log.w("RE7Recomp", "[wait] requested but no loading overlay; entering game");
+            deleteWaitHoldFile();
+            Toast.makeText(this, R.string.loading_wait_failed, Toast.LENGTH_LONG).show();
+            return false;
+        }
+        waitForPrecompile = true;
+        waitReleased = false;
+        waitStartMs = android.os.SystemClock.uptimeMillis();
+        waitStartWallMs = System.currentTimeMillis();
+        // 0 = initial grace not armed yet; pollLoadingOverlay arms it
+        // at boot stage >= 3 (or fresh progress sets it, switching the
+        // limit to WAIT_STALL_MS). Counting from here would charge the
+        // Vulkan/mapping/JIT-cache load against the sweep's grace.
+        waitLastProgressChangeMs = 0;
+        waitLastProgressMtime = 0;
+        waitLastProcessed = -1;
+        waitSawFreshProgress = false;
+        try {
+            File jitDir = Launcher.jitCacheDir(this);
+            jitDir.mkdirs();
+            // A leftover cancel file would stop the very sweep the
+            // user asked to wait for; the wait toggle already clears
+            // it in the Launcher, this is the defensive second clear.
+            File cancel = new File(jitDir, "precompile_all.cancel");
+            if (cancel.exists()) cancel.delete();
+            if (waitHoldFile != null && !waitHoldFile.exists()) {
+                waitHoldFile.createNewFile();
+            }
+        } catch (Throwable ignored) { }
+        float d = getResources().getDisplayMetrics().density;
+        // Consume touches so the touch pad behind the overlay cannot
+        // drive the game while entry is held.
+        loadingOverlay.setClickable(true);
+        loadingWaitDetail = new TextView(this);
+        loadingWaitDetail.setText(R.string.loading_wait_hint);
+        loadingWaitDetail.setTextColor(Color.LTGRAY);
+        loadingWaitDetail.setTextSize(14);
+        loadingWaitDetail.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailLp.gravity = Gravity.CENTER_HORIZONTAL;
+        detailLp.topMargin = (int) (12 * d);
+        detailLp.leftMargin = (int) (32 * d);
+        detailLp.rightMargin = (int) (32 * d);
+        loadingOverlay.addView(loadingWaitDetail, detailLp);
+        loadingWaitSkipBtn = new Button(this);
+        loadingWaitSkipBtn.setText(R.string.loading_wait_skip);
+        loadingWaitSkipBtn.setTextColor(Color.WHITE);
+        loadingWaitSkipBtn.setAllCaps(false);
+        loadingWaitSkipBtn.setBackgroundColor(Color.rgb(38, 44, 38));
+        loadingWaitSkipBtn.setPadding((int) (20 * d), (int) (10 * d),
+                (int) (20 * d), (int) (10 * d));
+        loadingWaitSkipBtn.setOnClickListener(v -> releaseWait("skip", 0));
+        LinearLayout.LayoutParams skipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        skipLp.gravity = Gravity.CENTER_HORIZONTAL;
+        skipLp.topMargin = (int) (20 * d);
+        loadingOverlay.addView(loadingWaitSkipBtn, skipLp);
+        Log.i("RE7Recomp", "[wait] holding entry until full precompile completes");
+        return true;
+    }
+
+    private void deleteWaitHoldFile() {
+        try {
+            if (waitHoldFile != null && waitHoldFile.exists()) waitHoldFile.delete();
+        } catch (Throwable ignored) { }
+    }
+
+    /* Release the hold exactly once. The sweep is never cancelled by
+     * releasing: deleting the hold file only drops it back to its
+     * normal half duty while gameplay runs, and its checkpoint stays
+     * valid for the next launch either way. If the first present has
+     * not happened yet the overlay stays as the normal loading screen
+     * and the regular poll removes it at stage >= 100. */
+    private void releaseWait(String reason, int toastRes) {
+        if (!waitActive()) return;
+        waitReleased = true;
+        deleteWaitHoldFile();
+        long waitedS = (android.os.SystemClock.uptimeMillis() - waitStartMs) / 1000;
+        Log.i("RE7Recomp", "[wait] released reason=" + reason
+                + " waited_s=" + waitedS
+                + " last_processed=" + waitLastProcessed);
+        if (toastRes != 0) {
+            Toast.makeText(this, toastRes, Toast.LENGTH_LONG).show();
+        }
+        if (loadingWaitDetail != null) loadingWaitDetail.setVisibility(View.GONE);
+        if (loadingWaitSkipBtn != null) loadingWaitSkipBtn.setVisibility(View.GONE);
+        if (loadingOverlay != null) loadingOverlay.setClickable(false);
+        if (lastBootStage >= 100) hideLoadingOverlay();
+    }
+
+    private static String formatWaitDuration(long totalS) {
+        if (totalS >= 3600) {
+            return String.format(java.util.Locale.US, "%d:%02d:%02d",
+                    totalS / 3600, (totalS % 3600) / 60, totalS % 60);
+        }
+        return String.format(java.util.Locale.US, "%d:%02d",
+                totalS / 60, totalS % 60);
+    }
+
+    private void updateLoadingStatus(int stage) {
         long[] jit = readJitProgress();
         if (jit != null) {
             loadingStatus.setText(getString(R.string.loading_jit, jit[0], jit[1]));
@@ -474,7 +656,163 @@ public class Re7Activity extends SDLActivity {
                     : R.string.loading_starting;
             loadingStatus.setText(res);
         }
+    }
+
+    private void pollLoadingOverlay() {
+        if (loadingOverlay == null) return;
+        int stage = 0;
+        try { stage = nativeGetBootStage(); } catch (Throwable ignored) { }
+        lastBootStage = stage;
+        long nowMs = android.os.SystemClock.uptimeMillis();
+        long elapsedS = (nowMs - loadingStartMs) / 1000;
+        if (loadingElapsed != null) {
+            loadingElapsed.setText(getString(R.string.loading_elapsed,
+                    formatWaitDuration(elapsedS)));
+        }
+        if (waitActive()) {
+            JitProgress jp = readJitProgressDetailed();
+            if (jp != null && "all_pdata".equals(jp.mode)) {
+                if (jp.mtime != waitLastProgressMtime
+                        || jp.processed != waitLastProcessed) {
+                    waitLastProgressMtime = jp.mtime;
+                    waitLastProcessed = jp.processed;
+                    waitLastProgressChangeMs = nowMs;
+                    waitSawFreshProgress = true;
+                }
+                if ("complete".equals(jp.tag) && jp.processed >= jp.entries) {
+                    releaseWait("complete", R.string.loading_wait_complete);
+                } else if ("end".equals(jp.tag)) {
+                    // Sweep stopped incomplete (cancelled elsewhere,
+                    // cache full/write failure, checkpoint failure):
+                    // enter with a warning, checkpoint resumes later.
+                    releaseWait("sweep_end", R.string.loading_wait_failed);
+                } else if (loadingStatus != null && loadingBar != null) {
+                    if ("verify".equals(jp.phase)) {
+                        // Display processed sits at entries/100% while
+                        // the prefix is re-examined; that is not done
+                        // until tag=complete, so show activity instead
+                        // of a full bar.
+                        loadingStatus.setText(R.string.loading_wait_verify);
+                        if (loadingWaitDetail != null) {
+                            loadingWaitDetail.setText(getString(
+                                    R.string.loading_jit, jp.processed, jp.entries));
+                        }
+                        if (!loadingBar.isIndeterminate()) {
+                            loadingBar.setIndeterminate(true);
+                        }
+                    } else {
+                        loadingStatus.setText(getString(
+                                R.string.loading_jit, jp.processed, jp.entries));
+                        if (loadingWaitDetail != null) {
+                            long pct = jp.entries > 0
+                                    ? jp.processed * 100 / jp.entries : 0;
+                            String eta = jp.etaS > 0
+                                    ? formatWaitDuration(jp.etaS)
+                                    : getString(R.string.loading_wait_eta_unknown);
+                            loadingWaitDetail.setText(getString(
+                                    R.string.loading_wait_detail, pct, eta));
+                        }
+                        if (loadingBar.isIndeterminate()) {
+                            loadingBar.setIndeterminate(false);
+                            loadingBar.setMax(1000);
+                        }
+                        loadingBar.setProgress((int) (jp.entries > 0
+                                ? jp.processed * 1000 / jp.entries : 0));
+                    }
+                }
+            } else if (loadingStatus != null && loadingBar != null) {
+                // No fresh sweep progress yet (JIT still loading its
+                // cache / spawn gate): keep the normal boot status,
+                // the hint + skip button below explain the hold.
+                updateLoadingStatus(stage);
+            }
+            if (waitActive() && activityResumed) {
+                // Anti-soft-lock: a sweep that never starts (no cache,
+                // no .pdata, spawn failure) or stops reporting must
+                // not hold the user forever. The skip button is always
+                // available well before these limits. The initial
+                // grace arms at stage >= 3 (load done, sweep spawned),
+                // not at onCreate, and only while resumed, so neither
+                // cache-load time nor background time counts against it.
+                if (!waitSawFreshProgress
+                        && waitLastProgressChangeMs == 0 && stage >= 3) {
+                    waitLastProgressChangeMs = nowMs;
+                }
+                long limitMs = waitSawFreshProgress
+                        ? WAIT_STALL_MS : WAIT_INITIAL_GRACE_MS;
+                if (waitLastProgressChangeMs != 0
+                        && nowMs - waitLastProgressChangeMs > limitMs) {
+                    releaseWait(waitSawFreshProgress ? "stall" : "no_progress",
+                            R.string.loading_wait_failed);
+                }
+            }
+            if (loadingOverlay == null) return; // released + hidden above
+            if (waitActive()) {
+                if (loadingHandler != null) {
+                    loadingHandler.postDelayed(this::pollLoadingOverlay, 250);
+                }
+                return;
+            }
+            // Released during this poll before the first present:
+            // fall through to the normal loading behavior below.
+        }
+        if (stage >= 100) { hideLoadingOverlay(); return; }
+        if (loadingStatus != null && loadingBar != null) {
+            updateLoadingStatus(stage);
+        }
         if (loadingHandler != null) loadingHandler.postDelayed(this::pollLoadingOverlay, 250);
+    }
+
+    /* Parsed precompile_all.progress for the wait gate. Only a file
+     * written this session counts: a stale tag=complete from a previous
+     * session must not release the hold before the native sweep has
+     * re-verified it (it rewrites the file when already complete). */
+    private static class JitProgress {
+        long processed = -1;
+        long entries = -1;
+        long etaS = 0;
+        long mtime = 0;
+        String mode = "";
+        String phase = "";
+        String tag = "";
+    }
+
+    private JitProgress readJitProgressDetailed() {
+        File f = loadingProgressFile;
+        if (f == null) return null;
+        try {
+            if (!f.isFile()) return null;
+            long mtime = f.lastModified();
+            if (mtime < waitStartWallMs - 5000) return null;
+            String line;
+            try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                line = br.readLine();
+            }
+            if (line == null) return null;
+            JitProgress jp = new JitProgress();
+            jp.mtime = mtime;
+            for (String tok : line.split(" ")) {
+                int eq = tok.indexOf('=');
+                if (eq <= 0) continue;
+                String key = tok.substring(0, eq);
+                String val = tok.substring(eq + 1);
+                try {
+                    switch (key) {
+                        case "processed": jp.processed = Long.parseLong(val); break;
+                        case "entries": jp.entries = Long.parseLong(val); break;
+                        case "eta_s": jp.etaS = Long.parseLong(val); break;
+                        case "mode": jp.mode = val; break;
+                        case "phase": jp.phase = val; break;
+                        case "tag": jp.tag = val; break;
+                        default: break;
+                    }
+                } catch (NumberFormatException ignored) { }
+            }
+            if (jp.processed < 0 || jp.entries <= 0) return null;
+            return jp;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /* Fresh (this session) incomplete precompile progress, or null. A stale
@@ -515,6 +853,9 @@ public class Re7Activity extends SDLActivity {
             loadingStatus = null;
             loadingElapsed = null;
             loadingBar = null;
+            loadingWaitDetail = null;
+            loadingWaitSkipBtn = null;
+            deleteWaitHoldFile();
             Log.i("RE7Recomp", "loading overlay removed (first present)");
         }
     }
@@ -532,6 +873,12 @@ public class Re7Activity extends SDLActivity {
          * so a single press never counts as the double press. */
         if (now - lastBackHandledMs < 300) return;
         lastBackHandledMs = now;
+        if (waitActive()) {
+            // Back while held = cancel the wait and enter, not ESC
+            // into a game the user cannot see yet.
+            releaseWait("back", 0);
+            return;
+        }
         if (now - lastBackMs <= 2000) {
             Log.i("RE7Recomp", "back pressed twice: exiting to launcher");
             exitToLauncher();
@@ -622,6 +969,11 @@ public class Re7Activity extends SDLActivity {
                 boolean fromPad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
                         || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
                 if (fromPad) {
+                    if (waitActive()) {
+                        // Pad cancel while held = cancel the wait.
+                        releaseWait("pad_back", 0);
+                        return true;
+                    }
                     /* Some Bluetooth/Xbox pads report B/back as KEYCODE_BACK:
                      * that is the game's cancel button, never an exit. ESC
                      * only, and it must not arm the double-press close. */
@@ -632,6 +984,13 @@ public class Re7Activity extends SDLActivity {
                 }
             }
             return true;
+        }
+        if (waitActive()) {
+            int src = event.getSource();
+            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                return true; // held: pad input must not drive the unseen game
+            }
         }
         if ("auto".equals(touchMode) && padView != null && event.getDeviceId() > 0
                 && kc != KeyEvent.KEYCODE_VOLUME_UP && kc != KeyEvent.KEYCODE_VOLUME_DOWN && kc != KeyEvent.KEYCODE_VOLUME_MUTE) {
@@ -656,6 +1015,11 @@ public class Re7Activity extends SDLActivity {
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         int src = event.getSource();
+        if (waitActive()
+                && ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    || (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)) {
+            return true; // held: sticks must not drive the unseen game
+        }
         if ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                 || (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
             if (mSurface != null && !mSurface.hasFocus()) mSurface.requestFocus();
@@ -795,7 +1159,21 @@ public class Re7Activity extends SDLActivity {
         } catch (Throwable ignored) { }
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        // The sweep is parked while backgrounded, so paused time must
+        // not count toward the stall/grace limits: restart the window
+        // on return instead of releasing on the first poll after a
+        // long background stay. An unarmed grace (0, boot still before
+        // stage 3) stays unarmed; the poll arms it once resumed.
+        if (waitActive() && waitLastProgressChangeMs != 0) {
+            waitLastProgressChangeMs = android.os.SystemClock.uptimeMillis();
+        }
+    }
+
     @Override protected void onPause() {
+        activityResumed = false;
         Vibrator v = sVibrator;
         if (v != null) { try { v.cancel(); } catch (Throwable ignored) { } }
         super.onPause();

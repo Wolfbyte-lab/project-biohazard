@@ -39,6 +39,11 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT License
 - **Usage**: Optional bundled open-source Vulkan driver for Qualcomm Adreno 6xx GPUs (`libvulkan_turnip.so`).
 
+## Mesa PanVK (faux123 universal build, bundled default driver)
+- **Project**: Mesa 3D (<https://gitlab.freedesktop.org/mesa/mesa>) PanVK driver, faux123 universal Android build `PanVK-faux123-universal-v2.0.0-rc17` (Mesa 26.3.0-devel per its `meta.json`; author faux123, vendor Mesa)
+- **License**: MIT License (Mesa; the .adpkg itself ships no license file, so confirm before public redistribution)
+- **Usage**: Bundled default Vulkan driver for Mali GPUs (`libvulkan_panfrost.so`, sha256 `4cca266d6dc5b6025128f28f15a2e34cc128f0234c997d354fa6bc32579c19a4`), stored as base64 asset parts (`assets/panvk_rc17.adpkg.zip.b64.part01..05`) and extracted on first use. Auto mode on Mali only, in the chain user-imported driver > bundled PanVK > System driver: it is the default when no imported driver exists and the fallback when an imported driver fails to load/probe; explicit system/Turnip/custom selections never use it.
+
 ## `stb_vorbis` / `stb`
 - **Project**: <https://github.com/nothings/stb>
 - **License**: MIT / Public Domain (Unlicense)

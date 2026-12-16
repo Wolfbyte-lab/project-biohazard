@@ -32,7 +32,8 @@
     <string name="fps_48">48 FPS (fluidez equilibrada)</string>
     <string name="fps_60">60 FPS (fluido)</string>
     <string name="setting_driver">Controlador Vulkan: %1$s</string>
-    <string name="drv_auto">Auto (Turnip en Adreno 6xx / 7xx &lt;Vk1.3 · PanVK en Mali si se importa)</string>
+    <string name="drv_auto">Auto (Turnip en Adreno 6xx / 7xx &lt;Vk1.3 · PanVK faux123 integrado en Mali)</string>
+    <string name="drv_auto_bundled">Auto (PanVK faux123 rc17 integrado en Mali · Turnip en Adreno)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Aviso: el controlador Vulkan personalizado no cargó en el último inicio; se usó el Vulkan del sistema. Detalles: %1$s</string>
     <string name="drv_turnip">Turnip integrado</string>
@@ -57,6 +58,8 @@
     <string name="setting_jit_precompile_all">Precompilar todo (.pdata): %1$s</string>
     <string name="status_jit_precompile_all_armed">Precompilación completa lista para el próximo inicio. Continúa entre sesiones en los núcleos pequeños y puede tardar decenas de minutos; el progreso está en el registro/diagnóstico. Toca de nuevo para cancelar.</string>
     <string name="status_jit_precompile_all_cancelled">Precompilación completa cancelada. Las funciones ya compiladas quedan en la caché JIT.</string>
+    <string name="setting_jit_precompile_wait">Esperar la precompilación completa: %1$s</string>
+    <string name="status_jit_precompile_wait_armed">El juego esperará a que termine la precompilación completa antes de entrar. Esto también activa Precompilar todo; puede tardar decenas de minutos y puedes entrar al juego en cualquier momento desde la pantalla de espera.</string>
     <string name="setting_res_idx_fix">Corrección del índice de resolución: %1$s</string>
     <string name="status_clear_confirm">Toca de nuevo para borrar la caché %1$s. Esto fuerza la recompilación en el próximo inicio.</string>
     <string name="setting_cpu_cores">Núcleos de CPU: %1$s</string>
@@ -130,7 +133,7 @@
     <string name="status_pack_unreadable_err">No se pudo leer el paquete de datos: %1$s</string>
     <string name="progress_extracting">Extrayendo paquete de datos: %1$s … %2$.2f / %3$.2f GB%4$s</string>
     <string name="progress_copying">Copiando %1$s … %2$.2f / %3$.2f GB%4$s</string>
-    <string name="help_text">Requiere tu propia copia de PC de Resident Evil 7: Biohazard (versión DirectX 11 sin RT; con re7.exe y re_chunk_000.pak; aprox. 13 GB).\n\nDestino de importación (%1$s, %2$.1f GB libres):\n%3$s\n\nTambién puedes copiar la carpeta del PC directamente por USB/tarjeta SD a cualquier carpeta externa de la app listada arriba o a la carpeta OBB:\n%4$s\n\nPartidas accesibles:\n%5$s\n\nSuperposición de configuración y caché JIT:\n%6$s</string>
+    <string name="help_text">Requiere tu propia copia de PC de Resident Evil 7: Biohazard (versión DirectX 11 sin RT; con re7.exe y re_chunk_000.pak; aprox. 13 GB).\n\nDestino de importación (%1$s, %2$.1f GB libres):\n%3$s\n\nTambién puedes copiar la carpeta del PC directamente por USB/tarjeta SD a cualquier carpeta externa de la app listada arriba o a la carpeta OBB:\n%4$s\n\nPartidas accesibles:\n%5$s\n\nSuperposición de configuración y caché JIT:\n%6$s\n\nCopias automáticas (partidas + caché, se guardan las 3 más nuevas; restauración manual descomprimiendo):\n%7$s</string>
     <string name="imp_missing_files">Faltan re7.exe y re_chunk_000.pak en esta carpeta. Selecciona la carpeta de instalación de Resident Evil 7: Biohazard en PC (versión DX11 sin RT).</string>
     <string name="imp_low_space">Espacio libre insuficiente: se requieren %1$.1f GB, hay %2$.1f GB libres.</string>
     <string name="imp_low_space_extract">Espacio libre insuficiente para extraer: se requieren %1$.1f GB, hay %2$.1f GB libres.</string>
@@ -191,6 +194,13 @@
     <string name="loading_jit">Precompilando funciones JIT (%1$d / %2$d)…</string>
     <string name="loading_game">Iniciando el juego…</string>
     <string name="loading_elapsed">Transcurrido: %1$s</string>
+    <string name="loading_wait_hint">Esperando la precompilación completa antes de entrar al juego. Si entras ahora, seguirá en segundo plano.</string>
+    <string name="loading_wait_detail">%1$d%% · quedan ~%2$s</string>
+    <string name="loading_wait_eta_unknown">estimando…</string>
+    <string name="loading_wait_verify">Verificando las funciones compiladas…</string>
+    <string name="loading_wait_skip">Cancelar la espera y entrar al juego</string>
+    <string name="loading_wait_complete">Precompilación completa terminada.</string>
+    <string name="loading_wait_failed">La precompilación no terminó: entrando al juego de todos modos. Continuará en el próximo inicio.</string>
     <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">Caché JIT: %1$s</string>
@@ -204,6 +214,15 @@
     <string name="hero_cache_pdata">Caché (.pdata)</string>
     <string name="hero_advanced_settings">Ajustes</string>
     <string name="hero_play">▶  INICIAR JUEGO</string>
+    <string name="hero_launch_now">▶ Jugar ahora</string>
+    <string name="hero_launch_now_sub">Entra ya · sin esperar</string>
+    <string name="hero_launch_wait">◷ Esperar a compilar</string>
+    <string name="hero_launch_wait_sub">Compila todo antes de entrar</string>
+    <string name="status_launch_mode_now">Jugar ahora: el juego entra directo, sin esperar la precompilación completa. Esa opción queda como está.</string>
+    <string name="status_launch_mode_wait">Esperar a compilar: la precompilación completa termina antes de entrar (puedes entrar antes desde la pantalla de espera).</string>
+    <string name="status_auto_backup_done">Copia automática guardada: %1$s (%2$s). La carpeta está en Ayuda.</string>
+    <string name="status_auto_backup_failed">Falló la copia automática: %1$s</string>
+    <string name="status_auto_backup_no_space">Copia automática omitida: espacio libre insuficiente (%1$s).</string>
     <string name="hero_close">✕ Cerrar</string>
     <string name="settings_tab_graphics">Gráficos</string>
     <string name="settings_tab_performance">Rendimiento</string>

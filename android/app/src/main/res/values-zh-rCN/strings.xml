@@ -32,7 +32,8 @@
     <string name="fps_48">48 FPS (均衡流畅)</string>
     <string name="fps_60">60 FPS (流畅)</string>
     <string name="setting_driver">Vulkan 驱动: %1$s</string>
-    <string name="drv_auto">自动 (Adreno 6xx / 7xx &lt;Vk1.3 用 Turnip · Mali 导入后用 PanVK)</string>
+    <string name="drv_auto">自动 (Adreno 6xx / 7xx &lt;Vk1.3 用 Turnip · Mali 用内置 PanVK faux123)</string>
+    <string name="drv_auto_bundled">自动 (Mali 用内置 PanVK faux123 rc17 · Adreno 用 Turnip)</string>
     <string name="drv_auto_custom">自动 (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">警告: 自定义 Vulkan 驱动上次启动加载失败, 已改用系统 Vulkan。详情: %1$s</string>
     <string name="drv_turnip">内置 Turnip</string>
@@ -57,6 +58,8 @@
     <string name="setting_jit_precompile_all">全部预编译 (.pdata): %1$s</string>
     <string name="status_jit_precompile_all_armed">完整预编译已为下次启动准备好。它会在小核上跨会话继续, 可能需要数十分钟; 进度在日志/诊断中。再点一次取消。</string>
     <string name="status_jit_precompile_all_cancelled">完整预编译已取消。已编译的函数保留在 JIT 缓存中。</string>
+    <string name="setting_jit_precompile_wait">等待全部预编译完成: %1$s</string>
+    <string name="status_jit_precompile_wait_armed">游戏会在进入前等待全部预编译完成。这也会开启全部预编译; 可能需要数十分钟, 你可以随时从等待画面进入游戏。</string>
     <string name="setting_res_idx_fix">分辨率索引修复: %1$s</string>
     <string name="status_clear_confirm">再点一次清除 %1$s 缓存。这会强制下次启动时重新编译。</string>
     <string name="setting_cpu_cores">CPU 核心: %1$s</string>
@@ -130,7 +133,7 @@
     <string name="status_pack_unreadable_err">无法读取数据包: %1$s</string>
     <string name="progress_extracting">正在解压数据包: %1$s … %2$.2f / %3$.2f GB%4$s</string>
     <string name="progress_copying">正在复制 %1$s … %2$.2f / %3$.2f GB%4$s</string>
-    <string name="help_text">需要你自己的 PC 版 Resident Evil 7: Biohazard (DirectX 11 非光追分支; 包含 re7.exe 和 re_chunk_000.pak; 约 13 GB)。\n\n导入目标 (%1$s, 可用 %2$.1f GB):\n%3$s\n\n你也可以通过 USB/SD 卡把 PC 文件夹直接复制到上面列出的任意外部应用文件夹或 OBB 文件夹:\n%4$s\n\n可访问存档:\n%5$s\n\n配置覆盖和 JIT 缓存:\n%6$s</string>
+    <string name="help_text">需要你自己的 PC 版 Resident Evil 7: Biohazard (DirectX 11 非光追分支; 包含 re7.exe 和 re_chunk_000.pak; 约 13 GB)。\n\n导入目标 (%1$s, 可用 %2$.1f GB):\n%3$s\n\n你也可以通过 USB/SD 卡把 PC 文件夹直接复制到上面列出的任意外部应用文件夹或 OBB 文件夹:\n%4$s\n\n可访问存档:\n%5$s\n\n配置覆盖和 JIT 缓存:\n%6$s\n\n自动备份（存档 + 缓存，保留最新 3 个；手动解压恢复）：\n%7$s</string>
     <string name="imp_missing_files">此文件夹缺少 re7.exe 和 re_chunk_000.pak。请选择你的 Resident Evil 7: Biohazard PC 安装文件夹 (DX11 非光追分支)。</string>
     <string name="imp_low_space">可用空间不足: 需要 %1$.1f GB, 可用 %2$.1f GB。</string>
     <string name="imp_low_space_extract">解压可用空间不足: 需要 %1$.1f GB, 可用 %2$.1f GB。</string>
@@ -191,6 +194,13 @@
     <string name="loading_jit">正在预编译 JIT 函数 (%1$d / %2$d)…</string>
     <string name="loading_game">正在启动游戏…</string>
     <string name="loading_elapsed">已用时: %1$s</string>
+    <string name="loading_wait_hint">正在等待全部预编译完成后再进入游戏。如果现在进入, 它会在后台继续运行。</string>
+    <string name="loading_wait_detail">%1$d%% · 还需约 %2$s</string>
+    <string name="loading_wait_eta_unknown">正在估算…</string>
+    <string name="loading_wait_verify">正在验证已编译的函数…</string>
+    <string name="loading_wait_skip">取消等待并进入游戏</string>
+    <string name="loading_wait_complete">全部预编译已完成。</string>
+    <string name="loading_wait_failed">预编译未完成 — 仍将进入游戏。下次启动时会继续。</string>
     <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT 缓存: %1$s</string>
@@ -204,6 +214,15 @@
     <string name="hero_cache_pdata">缓存 (.pdata)</string>
     <string name="hero_advanced_settings">设置</string>
     <string name="hero_play">▶  启动游戏</string>
+    <string name="hero_launch_now">▶ 立即游玩</string>
+    <string name="hero_launch_now_sub">直接进入 · 无需等待</string>
+    <string name="hero_launch_wait">◷ 等待编译</string>
+    <string name="hero_launch_wait_sub">进入前编译全部内容</string>
+    <string name="status_launch_mode_now">立即游玩：游戏直接启动，无需等待完整预编译。完整编译设置保持不变。</string>
+    <string name="status_launch_mode_wait">等待编译：完整预编译完成后再进入（可在等待画面提前进入）。</string>
+    <string name="status_auto_backup_done">自动备份已保存：%1$s (%2$s)。文件夹见帮助。</string>
+    <string name="status_auto_backup_failed">自动备份失败：%1$s</string>
+    <string name="status_auto_backup_no_space">自动备份已跳过：可用空间不足 (%1$s)。</string>
     <string name="hero_close">✕ 关闭</string>
     <string name="settings_tab_graphics">图形</string>
     <string name="settings_tab_performance">性能</string>

@@ -103,6 +103,7 @@ public class Launcher extends Activity {
     static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack); default off
     static final String PREF_JIT_PRECOMPILE = "jit_precompile"; // default ON (0.4.6): background precompile of stale-cache manifest; forced off in JIT Compat
     static final String PREF_JIT_PRECOMPILE_ALL = "jit_precompile_all"; // opt-in .pdata sweep, resumable; default OFF
+    static final String PREF_JIT_PRECOMPILE_WAIT = "jit_precompile_wait"; // opt-in, default OFF: hold the loading overlay until the .pdata sweep completes (implies PREF_JIT_PRECOMPILE_ALL)
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 2 | 4
@@ -119,15 +120,19 @@ public class Launcher extends Activity {
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
+    static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
+    static final String PREF_AUTO_BACKUP_AT = "auto_backup_at_ms";       // last auto-backup attempt (throttle); CANCELLED records nothing
+    static final String PREF_AUTO_BACKUP_LAST = "auto_backup_last";      // "name|bytes" of newest auto backup (diagnostics)
 
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button heroProfileBtn, heroCacheBtn, heroSettingsBtn, heroExportBtn;
+    private Button launchNowBtn, launchWaitBtn; // hero launch-mode segmented control (near PLAY)
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private View advancedPanel;
     private HeroBackgroundView heroBackground;
@@ -159,6 +164,18 @@ public class Launcher extends Activity {
     private volatile boolean cacheImportEmbedded;
     private volatile HttpURLConnection cacheDownloadConnection;
     private boolean pendingAutostart;
+    private volatile boolean autoBackupRunning;
+    /** PLAY cancel token of the in-flight background auto backup;
+     *  null when none runs. The pre-import backup never gets one. */
+    private volatile AutoBackup.Cancellation autoBackupCancellation;
+    private final Runnable autoBackupTick = new Runnable() {
+        @Override public void run() {
+            maybeAutoBackup("periodic", false);
+            ui.postDelayed(this, AUTO_BACKUP_PERIOD_MS);
+        }
+    };
+    private static final long AUTO_BACKUP_PERIOD_MS = 30L * 60L * 1000L;
+    private static final long AUTO_BACKUP_MIN_INTERVAL_MS = 10L * 60L * 1000L;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     /** All mounted app-specific game directories (internal + removable SD cards). */
@@ -253,6 +270,24 @@ public class Launcher extends Activity {
         return fallback;
     }
 
+    /** Accessible automatic-backup folder in Android/media/<pkg>/backups
+     *  (sibling of saves/, visible over USB; falls back to userDir/backups).
+     *  AutoBackup writes re7-auto-backup-*.zip there; restore is manual. */
+    @SuppressWarnings("deprecation")
+    static File backupDir(Activity a) {
+        File[] media = a.getExternalMediaDirs();
+        if (media != null && media.length > 0 && media[0] != null
+                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(media[0]))) {
+            File b = new File(media[0], "backups");
+            b.mkdirs();
+            try { new File(media[0], ".nomedia").createNewFile(); } catch (Exception ignored) { }
+            return b;
+        }
+        File fallback = new File(userDir(a), "backups");
+        fallback.mkdirs();
+        return fallback;
+    }
+
     static File userDir(Activity a) { return new File(a.getExternalFilesDir(null), "user"); }
     static File jitCacheDir(Activity a) { return new File(userDir(a), "jit_cache"); }
 
@@ -284,6 +319,14 @@ public class Launcher extends Activity {
         if ("auto".equals(mode)) {
             VulkanDriverManager.CustomDriver pan = VulkanDriverManager.findPanVk(this);
             if (pan != null) return getString(R.string.drv_auto_custom, pan.name);
+            java.util.List<VulkanDriverManager.CustomDriver> imported =
+                    VulkanDriverManager.list(this);
+            if (!imported.isEmpty()) {
+                return getString(R.string.drv_auto_custom, imported.get(0).name);
+            }
+            // No imported driver: the bundled PanVK faux123 is the
+            // Mali default (native still picks Turnip/System on Adreno).
+            return getString(R.string.drv_auto_bundled);
         }
         return getString(R.string.drv_auto);
     }
@@ -351,6 +394,8 @@ public class Launcher extends Activity {
         if (jitPrecompileBtn != null) jitPrecompileBtn.setText(getString(R.string.setting_jit_precompile, getString(jitPrecompile ? R.string.opt_on : R.string.opt_off)));
         boolean jitPrecompileAll = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
         if (jitPrecompileAllBtn != null) jitPrecompileAllBtn.setText(getString(R.string.setting_jit_precompile_all, getString(jitPrecompileAll ? R.string.opt_on : R.string.opt_off)));
+        boolean jitPrecompileWait = p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false);
+        if (jitPrecompileWaitBtn != null) jitPrecompileWaitBtn.setText(getString(R.string.setting_jit_precompile_wait, getString(jitPrecompileWait ? R.string.opt_on : R.string.opt_off)));
         boolean resIdxFix = p.getBoolean(PREF_RES_IDX_FIX, true);
         if (resIdxFixBtn != null) resIdxFixBtn.setText(getString(R.string.setting_res_idx_fix, getString(resIdxFix ? R.string.opt_on : R.string.opt_off)));
 
@@ -416,6 +461,7 @@ public class Launcher extends Activity {
                     AppLocale.labelFor(AppLocale.current(this))));
         }
         restyleSettingRows();
+        updateLaunchModeButtons(p);
         updateHero(p);
     }
 
@@ -506,6 +552,12 @@ public class Launcher extends Activity {
      *  smaller second line (Figma profile card / dock labels). */
     private CharSequence twoLineText(String first, String second,
                                      float firstSp, float secondSp, int firstColor) {
+        return twoLineText(first, second, firstSp, secondSp, firstColor, COL_MUTED);
+    }
+
+    private CharSequence twoLineText(String first, String second,
+                                     float firstSp, float secondSp,
+                                     int firstColor, int secondColor) {
         String text = second == null || second.isEmpty() ? first : first + "\n" + second;
         android.text.SpannableString s = new android.text.SpannableString(text);
         s.setSpan(new android.text.style.AbsoluteSizeSpan(
@@ -524,7 +576,7 @@ public class Launcher extends Activity {
                                     getResources().getDisplayMetrics())),
                     first.length() + 1, text.length(),
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            s.setSpan(new android.text.style.ForegroundColorSpan(COL_MUTED),
+            s.setSpan(new android.text.style.ForegroundColorSpan(secondColor),
                     first.length() + 1, text.length(),
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
@@ -552,6 +604,61 @@ public class Launcher extends Activity {
         }
     }
 
+    /** Hero launch-mode choice (owner request): a visible segmented
+     *  control right above the dock/PLAY, not buried in Settings.
+     *  "Play now" only clears PREF_JIT_PRECOMPILE_WAIT: it never
+     *  forces the full .pdata sweep (PREF_JIT_PRECOMPILE_ALL) on and
+     *  never clears a sweep cancel file, so the sweep setting stays
+     *  exactly as Settings left it. "Wait for compile" arms both
+     *  ALL and WAIT (waiting implies the sweep) and clears any
+     *  cancel file that would stop it. Selecting a segment only
+     *  records the choice (same prefs the Settings toggles and
+     *  startGame already use); PLAY launches. The selected segment
+     *  is driven by WAIT alone, so the default (WAIT off) shows
+     *  "Play now" selected whether or not ALL is armed. */
+    private void setLaunchMode(boolean wait) {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (wait) {
+            p.edit().putBoolean(PREF_JIT_PRECOMPILE_ALL, true)
+                    .putBoolean(PREF_JIT_PRECOMPILE_WAIT, true).apply();
+            try {
+                File cancel = new File(jitCacheDir(this),
+                        "precompile_all.cancel");
+                if (cancel.exists()) cancel.delete();
+            } catch (Exception ignored) { }
+        } else {
+            p.edit().putBoolean(PREF_JIT_PRECOMPILE_WAIT, false).apply();
+        }
+        status.setText(wait ? R.string.status_launch_mode_wait
+                : R.string.status_launch_mode_now);
+        updateSettingButtons();
+    }
+
+    private void updateLaunchModeButtons(SharedPreferences p) {
+        if (launchNowBtn == null || launchWaitBtn == null) return;
+        boolean wait = p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false);
+        styleLaunchSegment(launchNowBtn, !wait,
+                R.string.hero_launch_now, R.string.hero_launch_now_sub);
+        styleLaunchSegment(launchWaitBtn, wait,
+                R.string.hero_launch_wait, R.string.hero_launch_wait_sub);
+    }
+
+    private void styleLaunchSegment(Button btn, boolean selected,
+                                    int labelRes, int subRes) {
+        String label = (selected ? "\u2713 " : "") + getString(labelRes);
+        btn.setContentDescription(getString(labelRes));
+        btn.setSelected(selected);
+        if (selected) {
+            btn.setBackground(heroBg(COL_AMBER, COL_AMBER_LIGHT, 10));
+            btn.setText(twoLineText(label, getString(subRes),
+                    14f, 10f, 0xFF241605, 0xFF4A2E08));
+        } else {
+            btn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 10));
+            btn.setText(twoLineText(label, getString(subRes),
+                    14f, 10f, COL_TEXT, COL_MUTED));
+        }
+    }
+
     private void updateHero(SharedPreferences p) {
         if (heroProfileBtn == null) return;
         String profile = p.getString(PREF_HERO_PROFILE, "mali_g99");
@@ -576,7 +683,8 @@ public class Launcher extends Activity {
             String shortDrv = "turnip".equals(mode) ? "Turnip"
                     : "system".equals(mode) ? "System"
                     : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
-                    : VulkanDriverManager.findPanVk(this) != null ? "PanVK" : "Auto";
+                    : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
+                    : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK" : "Auto";
             heroDriverPill.setText(getString(R.string.hero_driver_pill, shortDrv));
         }
         if (heroCachePill != null) {
@@ -966,6 +1074,7 @@ public class Launcher extends Activity {
                     throw new IOException(getString(R.string.status_cache_import_cancelled));
                 }
                 final File zipFile = tmp;
+                backupBeforeCacheImport();
                 extracted = extractCacheZip(new CacheSource() {
                     @Override public InputStream open() throws Exception {
                         return new FileInputStream(zipFile);
@@ -1500,6 +1609,7 @@ public class Launcher extends Activity {
             long extracted = -1L;
             Exception failure = null;
             try {
+                backupBeforeCacheImport();
                 extracted = extractCacheZip(source, overwriteConfirmed, preserveHotDxvk);
             } catch (Exception e) {
                 failure = e;
@@ -1909,6 +2019,7 @@ public class Launcher extends Activity {
           .append(" jitCompat=").append(p.getBoolean(PREF_JIT_COMPAT, false))
           .append(" jitPrecompile=").append(p.getBoolean(PREF_JIT_PRECOMPILE, true))
           .append(" jitPrecompileAll=").append(p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false))
+          .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "2")).append('\n');
@@ -1935,6 +2046,11 @@ public class Launcher extends Activity {
             }
             sb.append("JIT Cache: AOT=").append(aotBytes / (1024 * 1024)).append(" MiB, Overlay=")
               .append(ovlBytes >= 1024 * 1024 ? (ovlBytes / (1024 * 1024)) + " MiB" : (ovlBytes / 1024) + " KiB").append('\n');
+        }
+        String lastBackup = p.getString(PREF_AUTO_BACKUP_LAST, "");
+        if (!lastBackup.isEmpty()) {
+            sb.append("Auto Backup: ").append(lastBackup)
+              .append(" in ").append(backupDir(this).getAbsolutePath()).append('\n');
         }
         String preProgress = readSmallFile(new File(jitDir, "precompile_all.progress"));
         if (!preProgress.isEmpty()) sb.append("JIT Precompile All: ").append(preProgress.trim()).append('\n');
@@ -2160,6 +2276,114 @@ public class Launcher extends Activity {
         }, "saves-backup").start();
     }
 
+    /* Automatic save + cache backup (AutoBackup): triggers are the
+     * return to the launcher after playing, a periodic check while
+     * the launcher stays open, and right before a cache import
+     * replaces the cache folders. Never runs while the game is
+     * running, always on a low-priority background thread, deduped by
+     * fingerprint and throttled (return/pre-import bypass the time
+     * throttle; the fingerprint still dedups). Manual "Backup Saves"
+     * above is unchanged. Restore is manual only. */
+    private void maybeAutoBackup(String reason, boolean bypassThrottle) {
+        if (cacheImporting || importer != null || autoBackupRunning) return;
+        if (!bypassThrottle) {
+            long lastAt = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getLong(PREF_AUTO_BACKUP_AT, 0L);
+            if (lastAt > 0L && System.currentTimeMillis() - lastAt
+                    < AUTO_BACKUP_MIN_INTERVAL_MS) return;
+        }
+        autoBackupRunning = true;
+        final AutoBackup.Cancellation cancellation =
+                new AutoBackup.Cancellation();
+        autoBackupCancellation = cancellation;
+        Thread t = new Thread(() -> {
+            android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            try {
+                runAutoBackupSync(reason, false, cancellation);
+            } finally {
+                if (autoBackupCancellation == cancellation) {
+                    autoBackupCancellation = null;
+                }
+                autoBackupRunning = false;
+            }
+        }, "auto-backup");
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
+    }
+
+    /** Synchronous core, background threads only. Records the covered
+     *  fingerprint on success and the attempt time for the throttle
+     *  on every outcome except CANCELLED (PLAY won: no prefs at all,
+     *  no status line). Reports on the status line unless
+     *  {@code quiet} (pre-import: import progress owns the status).
+     *  {@code cancellation} is null for pre-import, which PLAY must
+     *  never cancel. */
+    private AutoBackup.Result runAutoBackupSync(String reason, boolean quiet,
+                                                AutoBackup.Cancellation cancellation) {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String last = p.getString(PREF_AUTO_BACKUP_LAST, "");
+        int cut = last.indexOf(" (");
+        AutoBackup.Result r = AutoBackup.run(backupDir(this), saveDir(this),
+                new File(userDir(this), "steam_saves"), userDir(this), reason,
+                "v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")",
+                p.getString(PREF_AUTO_BACKUP_FP, ""),
+                cut > 0 ? last.substring(0, cut) : last, cancellation);
+        if (r.kind == AutoBackup.Kind.CANCELLED) return r;
+        // Attempt throttle: unchanged/empty/no-space/failed runs also
+        // count, so launcher-open does not retry them back to back.
+        // Return-from-game and pre-import bypass the throttle check.
+        p.edit().putLong(PREF_AUTO_BACKUP_AT, System.currentTimeMillis())
+                .apply();
+        if (r.kind == AutoBackup.Kind.DONE) {
+            SharedPreferences.Editor e = p.edit()
+                    .putString(PREF_AUTO_BACKUP_LAST,
+                            r.file.getName() + " (" + cacheSizeLabel(r.bytes) + ")");
+            if (!r.fingerprint.isEmpty()) e.putString(PREF_AUTO_BACKUP_FP, r.fingerprint);
+            e.apply();
+            if (!quiet) {
+                ui.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText(getString(R.string.status_auto_backup_done,
+                                r.file.getName(), cacheSizeLabel(r.bytes)));
+                    }
+                });
+            }
+        } else if (!quiet && r.kind == AutoBackup.Kind.SKIPPED_SPACE) {
+            ui.post(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    status.setText(getString(
+                            R.string.status_auto_backup_no_space, r.message));
+                }
+            });
+        } else if (!quiet && r.kind == AutoBackup.Kind.FAILED) {
+            ui.post(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    status.setText(getString(
+                            R.string.status_auto_backup_failed, r.message));
+                }
+            });
+        }
+        return r;
+    }
+
+    /** Pre-import guard, called on the import/download background
+     *  thread before extractCacheZip swaps the cache folders: the
+     *  current saves + cache are backed up first (dedup makes this a
+     *  no-op when the newest backup already covers them). A failed
+     *  backup is logged (AutoBackup.TAG) but does not block the
+     *  import the user confirmed / the automatic embedded import. */
+    private void backupBeforeCacheImport() {
+        try {
+            if (optimizedCacheBytes() <= 0L) return;
+            // Null token: pre-import is never PLAY-cancelled.
+            runAutoBackupSync("pre-import", true, null);
+        } catch (Exception e) {
+            android.util.Log.w(AutoBackup.TAG,
+                    "pre-import backup failed: " + e);
+        }
+    }
+
     private void copyRuntimeLog() {
         StringBuilder sb = new StringBuilder();
         appendDiagnosticHeader(sb);
@@ -2269,6 +2493,30 @@ public class Launcher extends Activity {
         for (File d : allImportDirs(this)) d.mkdirs();
         userDir(this).mkdirs();
         saveDir(this);
+        /* Pre-warm the bundled PanVK extraction off the main thread:
+         * the first extraction decodes/inflates ~30 MB, and doing that
+         * synchronously at game start risks an ANR. In auto mode (or a
+         * stale custom:<id> that will normalize to auto) the bundled
+         * driver is always offered as imported > bundled > System, so
+         * extract it while the user is still in the launcher; the
+         * game-start call then hits the marker fast path. Explicit
+         * system/turnip/valid-custom selections skip it. */
+        {
+            android.content.SharedPreferences dp =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            String dmode = dp.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+            boolean bundledWanted = !"system".equals(dmode) && !"turnip".equals(dmode)
+                    && VulkanDriverManager.findSelected(this, dp) == null;
+            if (bundledWanted) {
+                android.content.Context appCtx = getApplicationContext();
+                Thread t = new Thread(
+                        () -> VulkanDriverManager.ensureBundledPanVk(appCtx),
+                        "bundled-panvk-extract");
+                t.setPriority(Thread.MIN_PRIORITY);
+                t.setDaemon(true);
+                t.start();
+            }
+        }
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -2516,7 +2764,12 @@ public class Launcher extends Activity {
         jitPrecompileAllBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             boolean next = !p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
-            p.edit().putBoolean(PREF_JIT_PRECOMPILE_ALL, next).apply();
+            // Waiting for a sweep that will not run makes no sense:
+            // turning the sweep off also turns the wait off.
+            p.edit().putBoolean(PREF_JIT_PRECOMPILE_ALL, next)
+                    .putBoolean(PREF_JIT_PRECOMPILE_WAIT,
+                            next && p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
+                    .apply();
             File cancel = new File(jitCacheDir(this), "precompile_all.cancel");
             try {
                 if (next) {
@@ -2530,9 +2783,31 @@ public class Launcher extends Activity {
             } catch (Exception ignored) { }
             updateSettingButtons();
         });
+        jitPrecompileWaitBtn = new Button(this);
+        jitPrecompileWaitBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            boolean next = !p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false);
+            // The wait holds entry until the .pdata sweep completes,
+            // so arming it also arms the sweep itself (and clears any
+            // cancel file that would stop it). Turning the wait off
+            // leaves the sweep setting untouched.
+            if (next) {
+                p.edit().putBoolean(PREF_JIT_PRECOMPILE_WAIT, true)
+                        .putBoolean(PREF_JIT_PRECOMPILE_ALL, true).apply();
+                try {
+                    File cancel = new File(jitCacheDir(this), "precompile_all.cancel");
+                    if (cancel.exists()) cancel.delete();
+                } catch (Exception ignored) { }
+                status.setText(getString(R.string.status_jit_precompile_wait_armed));
+            } else {
+                p.edit().putBoolean(PREF_JIT_PRECOMPILE_WAIT, false).apply();
+            }
+            updateSettingButtons();
+        });
         settingsRow5.addView(interlacedBtn, wp);
         settingsRow5.addView(gpuProfBtn, wp);
         settingsRow5.addView(jitPrecompileAllBtn, wp);
+        settingsRow5.addView(jitPrecompileWaitBtn, wp);
         col.addView(settingsRow5);
 
         LinearLayout settingsRow6 = new LinearLayout(this);
@@ -2856,6 +3131,36 @@ public class Launcher extends Activity {
         barLp.topMargin = dp(6);
         hero.addView(bar, barLp);
 
+        // Launch-mode segmented control, directly above the dock so
+        // the Play now / Wait for compile choice is visible next to
+        // PLAY on the main screen (see setLaunchMode). Selection is
+        // recorded in the existing precompile prefs; PLAY launches.
+        LinearLayout launchModeRow = new LinearLayout(this);
+        launchModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        launchModeRow.setGravity(Gravity.CENTER_VERTICAL);
+        launchModeRow.setPadding(dp(4), dp(4), dp(4), dp(4));
+        launchModeRow.setBackground(heroBg(COL_DOCK_GLASS, COL_MOSS_STROKE, 12));
+        LinearLayout.LayoutParams launchModeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        launchModeLp.topMargin = dp(8);
+        launchNowBtn = new Button(this);
+        launchNowBtn.setAllCaps(false);
+        launchNowBtn.setGravity(Gravity.CENTER);
+        launchNowBtn.setPadding(dp(10), dp(3), dp(10), dp(3));
+        launchNowBtn.setOnClickListener(v -> setLaunchMode(false));
+        launchModeRow.addView(launchNowBtn,
+                new LinearLayout.LayoutParams(0, dp(42), 1f));
+        launchWaitBtn = new Button(this);
+        launchWaitBtn.setAllCaps(false);
+        launchWaitBtn.setGravity(Gravity.CENTER);
+        launchWaitBtn.setPadding(dp(10), dp(3), dp(10), dp(3));
+        launchWaitBtn.setOnClickListener(v -> setLaunchMode(true));
+        LinearLayout.LayoutParams launchWaitLp =
+                new LinearLayout.LayoutParams(0, dp(42), 1f);
+        launchWaitLp.leftMargin = dp(6);
+        launchModeRow.addView(launchWaitBtn, launchWaitLp);
+        hero.addView(launchModeRow, launchModeLp);
+
         // Bottom dock: padding 24, gap 20, cards 820/330/330/656.
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
@@ -3131,6 +3436,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[1], jitCompatBtn);
         addSettingRow(pages[1], jitPrecompileBtn);
         addSettingRow(pages[1], jitPrecompileAllBtn);
+        addSettingRow(pages[1], jitPrecompileWaitBtn);
         addSettingRow(pages[1], resIdxFixBtn);
         addSettingRow(pages[1], hudBtn);
         // Driver & controls
@@ -3376,6 +3682,7 @@ public class Launcher extends Activity {
 
     @Override protected void onPause() {
         launcherResumed = false;
+        ui.removeCallbacks(autoBackupTick);
         if (launchingGame) gameLaunchPaused = true;
         if (videoBackground != null) videoBackground.setWanted(false);
         updateHeroAnimation();
@@ -3392,7 +3699,8 @@ public class Launcher extends Activity {
         // Only the return from the game (a pause happened in
         // between) clears the launch state.
         boolean launchBlip = launchingGame && !gameLaunchPaused;
-        if (launchingGame && gameLaunchPaused) {
+        boolean returnedFromGame = launchingGame && gameLaunchPaused;
+        if (returnedFromGame) {
             launchingGame = false;
             gameLaunchPaused = false;
         }
@@ -3403,6 +3711,17 @@ public class Launcher extends Activity {
         updateHeroAnimation();
         if (!launchBlip) startAmbientAudio(); // continuous: hero + settings
         maybeAutoImportEmbeddedCache();
+        // Automatic backup: right after returning from the game
+        // (fresh save/cache), otherwise throttled+fingerprint-deduped
+        // on launcher open; periodic re-check while it stays open.
+        // Skipped on the autostart blip and while a cache import runs
+        // (the import path backs up first, see backupBeforeCacheImport).
+        if (!launchBlip) {
+            maybeAutoBackup(returnedFromGame ? "return" : "launcher",
+                    returnedFromGame);
+            ui.removeCallbacks(autoBackupTick);
+            ui.postDelayed(autoBackupTick, AUTO_BACKUP_PERIOD_MS);
+        }
         updateJitCacheButton();
         updateSettingButtons();
         if (play != null && importer == null) refresh();
@@ -3419,7 +3738,8 @@ public class Launcher extends Activity {
                 target.getAbsolutePath(),
                 obb != null ? obb.getAbsolutePath() : "Android/obb/ch.plum.re7recomp",
                 saveDir(this).getAbsolutePath(),
-                userDir(this).getAbsolutePath()));
+                userDir(this).getAbsolutePath(),
+                backupDir(this).getAbsolutePath()));
         if (cacheImporting) {
             play.setEnabled(false);
             return;
@@ -3449,6 +3769,8 @@ public class Launcher extends Activity {
         packBtn.setEnabled(!busy);
         if (importCacheBtn != null) importCacheBtn.setEnabled(!busy);
         if (backupSavesBtn != null) backupSavesBtn.setEnabled(!busy);
+        if (launchNowBtn != null) launchNowBtn.setEnabled(!busy);
+        if (launchWaitBtn != null) launchWaitBtn.setEnabled(!busy);
         if (downloadCacheBtn != null) downloadCacheBtn.setEnabled(!busy);
         if (busy) {
             if (clearJitBtn != null) clearJitBtn.setEnabled(false);
@@ -3512,6 +3834,14 @@ public class Launcher extends Activity {
             status.setText(R.string.status_cache_import_wait);
             return;
         }
+        // PLAY wins over a background auto backup: cancel it
+        // cooperatively (per entry/block, before rename) so the
+        // game gets no backup I/O competition. It publishes and
+        // prunes nothing and records no prefs. A pre-import backup
+        // has no token and is unaffected (PLAY is also blocked
+        // above while an import runs).
+        AutoBackup.Cancellation backupCancel = autoBackupCancellation;
+        if (backupCancel != null) backupCancel.cancel();
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         Intent i = new Intent(this, Re7Activity.class);
         i.putExtra("game_dir", gameDir(this).getAbsolutePath());
@@ -3527,6 +3857,7 @@ public class Launcher extends Activity {
         i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
         i.putExtra("jit_precompile", p.getBoolean(PREF_JIT_PRECOMPILE, true));
         i.putExtra("jit_precompile_all", p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false));
+        i.putExtra("jit_precompile_wait", p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false));
         i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
         i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "2"));

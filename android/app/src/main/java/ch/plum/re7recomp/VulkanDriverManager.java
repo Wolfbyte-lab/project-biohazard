@@ -5,14 +5,20 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.util.Base64;
+import android.util.Base64InputStream;
+import android.util.Log;
 
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
@@ -20,11 +26,37 @@ import java.util.zip.ZipInputStream;
 
 /**
  * Manages user-imported custom Vulkan drivers (standard Adrenotools .zip with meta.json + .so,
- * or raw .so files) stored inside app-private filesDir/drivers/.
+ * or raw .so files) stored inside app-private filesDir/drivers/, plus the bundled
+ * PanVK faux123 default driver (see ensureBundledPanVk).
  */
 final class VulkanDriverManager {
     static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | custom:<id>
     private static final String META_FILE = "driver_info.json";
+
+    /* Bundled default driver: PanVK faux123 universal v2.0.0-rc17 (Mesa
+     * 26.3.0-devel, meta.json minApi 29, Mali G52/G57/G610/G615/G710/G77),
+     * the exact .adpkg the owner supplied. It ships as base64 asset parts
+     * (the project's pattern for embedded binaries: audit_clean_tree
+     * forbids tracked .so files and any file over 2 MiB, and there is no
+     * stable upstream URL for rc17 to fetch in CI) and is extracted once
+     * into filesDir/drivers_bundled/, OUTSIDE driversRoot, so it never
+     * appears as an imported driver and can never shadow one: in auto
+     * mode on Mali the native chain is imported > bundled > System, so
+     * it is the default with no imported driver and the fallback when
+     * an imported driver fails to load/probe. Explicit
+     * system/turnip/custom selections never reach it. Extraction
+     * verifies the library sha256 pinned below before the driver is
+     * handed to native code. */
+    static final String BUNDLED_PANVK_NAME = "PanVK-faux123-universal-v2.0.0-rc17 (bundled)";
+    private static final String BUNDLED_PANVK_ID = "panvk-faux123-v2.0.0-rc17";
+    private static final String BUNDLED_PANVK_LIB = "libvulkan_panfrost.so";
+    private static final long BUNDLED_PANVK_LIB_BYTES = 24596344L;
+    private static final String BUNDLED_PANVK_LIB_SHA256 =
+            "4cca266d6dc5b6025128f28f15a2e34cc128f0234c997d354fa6bc32579c19a4";
+    private static final String[] BUNDLED_PANVK_ASSETS = {
+            "panvk_rc17.adpkg.zip.b64.part01", "panvk_rc17.adpkg.zip.b64.part02",
+            "panvk_rc17.adpkg.zip.b64.part03", "panvk_rc17.adpkg.zip.b64.part04",
+            "panvk_rc17.adpkg.zip.b64.part05" };
 
     static final class CustomDriver {
         final String id;
@@ -87,6 +119,178 @@ final class VulkanDriverManager {
             if (s.contains("panvk") || s.contains("panfrost") || s.contains("mali")) return d;
         }
         return null;
+    }
+
+    /** Any user-imported driver at all. In auto mode an imported driver
+     *  (PanVK preferred, else the first) always wins over the bundled
+     *  default, matching the native auto-pick order. */
+    static boolean hasImportedDriver(Context ctx) {
+        return !list(ctx).isEmpty();
+    }
+
+    private static File bundledPanVkDir(Context ctx) {
+        return new File(new File(ctx.getFilesDir(), "drivers_bundled"), BUNDLED_PANVK_ID);
+    }
+
+    /* A failed extraction is retried at most once per cooldown window
+     * instead of on every launch: a corrupt asset would otherwise
+     * re-decode/re-inflate ~30 MB on the main thread each start. The
+     * marker is keyed by driver id, so a future bundled version gets a
+     * fresh attempt immediately. */
+    private static final long BUNDLED_FAIL_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
+
+    private static File bundledFailMarker(File dir) {
+        return new File(dir.getParentFile(), BUNDLED_PANVK_ID + ".failed");
+    }
+
+    private static void markBundledFailed(File dir) {
+        try {
+            File parent = dir.getParentFile();
+            if (parent != null) parent.mkdirs();
+            File marker = bundledFailMarker(dir);
+            try (FileOutputStream out = new FileOutputStream(marker)) {
+                out.write(Long.toString(System.currentTimeMillis())
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Fast path: library present at the pinned size and the marker
+     *  records the pinned sha256 + library name. The marker is written
+     *  only after the extracted library's sha256 verified, into the
+     *  temp dir that is renamed into place, so checking the recorded
+     *  hash is cheap and sound; re-hashing 24.6 MB on every launch
+     *  (main thread) is not. Same-size corruption after extraction is
+     *  still caught by the native load/probe fallback to System. */
+    private static boolean bundledMarkerValid(File dir, File lib) {
+        if (!lib.isFile() || lib.length() != BUNDLED_PANVK_LIB_BYTES) return false;
+        File marker = new File(dir, META_FILE);
+        if (!marker.isFile() || marker.length() > 65536) return false;
+        try (InputStream in = new java.io.FileInputStream(marker)) {
+            byte[] b = new byte[(int) marker.length()];
+            int n = in.read(b);
+            if (n <= 0) return false;
+            JSONObject j = new JSONObject(new String(b, 0, n, StandardCharsets.UTF_8));
+            return BUNDLED_PANVK_LIB_SHA256.equals(j.optString("sha256", ""))
+                    && BUNDLED_PANVK_LIB.equals(j.optString("libraryName", ""));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Extract (once) and return the bundled PanVK default driver, or
+     *  null when extraction/verification fails -- the caller then simply
+     *  does not offer it to native code and auto mode falls back exactly
+     *  as before this driver was bundled. Synchronous: first call
+     *  decodes ~6 MB of base64 and inflates the 24.6 MB library, so the
+     *  Launcher pre-warms it on a background thread and the game-start
+     *  call normally hits the marker fast path; later calls are a
+     *  marker-sha + size check. Synchronized so the pre-warm and a
+     *  game start can never extract into the same temp dir at once.
+     *  Written to a temp dir and renamed, so a killed extraction never
+     *  leaves a half driver that later looks valid. Failures leave a
+     *  cooldown marker (see above) instead of retrying every launch. */
+    static synchronized CustomDriver ensureBundledPanVk(Context ctx) {
+        File dir = bundledPanVkDir(ctx);
+        File lib = new File(dir, BUNDLED_PANVK_LIB);
+        if (bundledMarkerValid(dir, lib)) {
+            bundledFailMarker(dir).delete();
+            return new CustomDriver(BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME,
+                    dir.getAbsolutePath(), BUNDLED_PANVK_LIB);
+        }
+        File failMarker = bundledFailMarker(dir);
+        if (failMarker.isFile()) {
+            long age = System.currentTimeMillis() - failMarker.lastModified();
+            if (age >= 0 && age < BUNDLED_FAIL_COOLDOWN_MS) return null;
+        }
+        File tmp = new File(dir.getParentFile(), BUNDLED_PANVK_ID + ".tmp");
+        try {
+            deleteRec(tmp);
+            if (!tmp.mkdirs()) {
+                markBundledFailed(dir);
+                return null;
+            }
+            List<InputStream> parts = new ArrayList<>();
+            for (String asset : BUNDLED_PANVK_ASSETS) {
+                parts.add(new Base64InputStream(ctx.getAssets().open(asset), Base64.DEFAULT));
+            }
+            boolean wroteLib = false;
+            String metaName = null;
+            String metaLib = null;
+            try (ZipInputStream zis = new ZipInputStream(
+                    new SequenceInputStream(Collections.enumeration(parts)))) {
+                ZipEntry e;
+                byte[] buf = new byte[65536];
+                while ((e = zis.getNextEntry()) != null) {
+                    if (e.isDirectory()) continue;
+                    String bn = new File(e.getName().replace('\\', '/')).getName();
+                    if ("meta.json".equalsIgnoreCase(bn)) {
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        int n;
+                        while ((n = zis.read(buf)) > 0) baos.write(buf, 0, n);
+                        JSONObject mj = new JSONObject(baos.toString(StandardCharsets.UTF_8.name()));
+                        metaName = mj.optString("name", "");
+                        metaLib = new File(mj.optString("libraryName", "")
+                                .replace('\\', '/')).getName();
+                    } else if (BUNDLED_PANVK_LIB.equals(bn)) {
+                        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                        long total = 0L;
+                        try (FileOutputStream out = new FileOutputStream(new File(tmp, bn))) {
+                            int n;
+                            while ((n = zis.read(buf)) > 0) {
+                                out.write(buf, 0, n);
+                                sha.update(buf, 0, n);
+                                total += n;
+                            }
+                        }
+                        StringBuilder hex = new StringBuilder();
+                        for (byte b : sha.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
+                        if (total != BUNDLED_PANVK_LIB_BYTES
+                                || !BUNDLED_PANVK_LIB_SHA256.equals(hex.toString())) {
+                            Log.w("RE7Recomp", "[driver] bundled PanVK sha256/size mismatch: bytes="
+                                    + total + " sha256=" + hex);
+                            deleteRec(tmp);
+                            markBundledFailed(dir);
+                            return null;
+                        }
+                        wroteLib = true;
+                    }
+                }
+            }
+            File tmpLib = new File(tmp, BUNDLED_PANVK_LIB);
+            if (!wroteLib || !isArm64Elf(tmpLib)
+                    || (metaLib != null && !metaLib.isEmpty()
+                            && !BUNDLED_PANVK_LIB.equals(metaLib))) {
+                Log.w("RE7Recomp", "[driver] bundled PanVK package invalid (meta name=" + metaName + ")");
+                deleteRec(tmp);
+                markBundledFailed(dir);
+                return null;
+            }
+            JSONObject info = new JSONObject();
+            info.put("name", BUNDLED_PANVK_NAME);
+            info.put("libraryName", BUNDLED_PANVK_LIB);
+            info.put("bundled", true);
+            info.put("sha256", BUNDLED_PANVK_LIB_SHA256);
+            try (FileOutputStream out = new FileOutputStream(new File(tmp, META_FILE))) {
+                out.write(info.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            deleteRec(dir);
+            if (!tmp.renameTo(dir)) {
+                deleteRec(tmp);
+                markBundledFailed(dir);
+                return null;
+            }
+            bundledFailMarker(dir).delete();
+            Log.i("RE7Recomp", "[driver] bundled PanVK rc17 extracted to " + dir.getAbsolutePath());
+            return new CustomDriver(BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME,
+                    dir.getAbsolutePath(), BUNDLED_PANVK_LIB);
+        } catch (Exception e) {
+            Log.w("RE7Recomp", "[driver] bundled PanVK extraction failed", e);
+            deleteRec(tmp);
+            markBundledFailed(dir);
+            return null;
+        }
     }
 
     static boolean remove(Context ctx, String id) {

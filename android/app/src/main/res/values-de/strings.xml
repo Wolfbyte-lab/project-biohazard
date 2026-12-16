@@ -32,7 +32,8 @@
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>
-    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · PanVK auf Mali, falls importiert)</string>
+    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK faux123 auf Mali)</string>
+    <string name="drv_auto_bundled">Auto (gebündeltes PanVK faux123 rc17 auf Mali · Turnip auf Adreno)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
     <string name="drv_turnip">Gebündeltes Turnip</string>
@@ -57,6 +58,8 @@
     <string name="setting_jit_precompile_all">Alles vorkompilieren (.pdata): %1$s</string>
     <string name="status_jit_precompile_all_armed">Vollständige Vorkompilierung für den nächsten Start aktiviert. Sie wird sitzungsübergreifend auf den Effizienz-Kernen fortgesetzt und kann Dutzende Minuten dauern; Fortschritt steht im Log/Diagnosebereich. Erneut tippen zum Abbrechen.</string>
     <string name="status_jit_precompile_all_cancelled">Vollständige Vorkompilierung abgebrochen. Bereits kompilierte Funktionen bleiben im JIT-Cache.</string>
+    <string name="setting_jit_precompile_wait">Auf vollständige Vorkompilierung warten: %1$s</string>
+    <string name="status_jit_precompile_wait_armed">Das Spiel wartet vor dem Start auf die vollständige Vorkompilierung. Dadurch wird auch Alles vorkompilieren aktiviert; es kann Dutzende Minuten dauern, und du kannst jederzeit über den Wartebildschirm ins Spiel.</string>
     <string name="setting_res_idx_fix">Auflösungsindex-Fix: %1$s</string>
     <string name="status_clear_confirm">Nochmal tippen, um den %1$s-Cache zu leeren. Das erzwingt Neukompilierung beim nächsten Start.</string>
     <string name="setting_cpu_cores">CPU-Kerne: %1$s</string>
@@ -130,7 +133,7 @@
     <string name="status_pack_unreadable_err">Datenpaket nicht lesbar: %1$s</string>
     <string name="progress_extracting">Entpacke Datenpaket: %1$s … %2$.2f / %3$.2f GB%4$s</string>
     <string name="progress_copying">Kopiere %1$s … %2$.2f / %3$.2f GB%4$s</string>
-    <string name="help_text">Benötigt wird deine eigene PC-Installation von RE Engine (2017) (DirectX-11-Non-RT-Branch; mit re7.exe und re_chunk_000.pak; ca. 13 GB).\n\nImport-Ziel (%1$s, %2$.1f GB frei):\n%3$s\n\nAlternativ kannst du den PC-Ordner direkt per USB/SD-Karte in das genannte Verzeichnis oder in den OBB-Ordner kopieren:\n%4$s\n\nZugängliche Spielstände:\n%5$s\n\nKonfig-Overlay und JIT-Cache:\n%6$s</string>
+    <string name="help_text">Benötigt wird deine eigene PC-Installation von RE Engine (2017) (DirectX-11-Non-RT-Branch; mit re7.exe und re_chunk_000.pak; ca. 13 GB).\n\nImport-Ziel (%1$s, %2$.1f GB frei):\n%3$s\n\nAlternativ kannst du den PC-Ordner direkt per USB/SD-Karte in das genannte Verzeichnis oder in den OBB-Ordner kopieren:\n%4$s\n\nZugängliche Spielstände:\n%5$s\n\nKonfig-Overlay und JIT-Cache:\n%6$s\n\nAutomatische Backups (Spielstände + Cache, die neuesten 3 bleiben; manuell per Entpacken wiederherstellen):\n%7$s</string>
     <string name="imp_missing_files">In diesem Ordner fehlen re7.exe und re_chunk_000.pak. Wähle deinen RE-Engine-2017-PC-Ordner (DX11-Non-RT-Branch).</string>
     <string name="imp_low_space">Zu wenig freier Speicher: %1$.1f GB nötig, %2$.1f GB frei.</string>
     <string name="imp_low_space_extract">Zu wenig freier Speicher zum Entpacken: %1$.1f GB nötig, %2$.1f GB frei.</string>
@@ -191,6 +194,13 @@
     <string name="loading_jit">JIT-Funktionen werden vorkompiliert (%1$d / %2$d)…</string>
     <string name="loading_game">Spiel wird gestartet…</string>
     <string name="loading_elapsed">Verstrichen: %1$s</string>
+    <string name="loading_wait_hint">Warten auf die vollständige Vorkompilierung vor dem Spielstart. Beim sofortigen Start läuft sie im Hintergrund weiter.</string>
+    <string name="loading_wait_detail">%1$d%% · noch ca. %2$s</string>
+    <string name="loading_wait_eta_unknown">wird geschätzt…</string>
+    <string name="loading_wait_verify">Kompilierte Funktionen werden überprüft…</string>
+    <string name="loading_wait_skip">Warten abbrechen und Spiel starten</string>
+    <string name="loading_wait_complete">Vollständige Vorkompilierung abgeschlossen.</string>
+    <string name="loading_wait_failed">Die Vorkompilierung wurde nicht abgeschlossen — das Spiel startet trotzdem. Sie wird beim nächsten Start fortgesetzt.</string>
     <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT-Cache: %1$s</string>
@@ -204,6 +214,15 @@
     <string name="hero_cache_pdata">Cache (.pdata)</string>
     <string name="hero_advanced_settings">Einstellungen</string>
     <string name="hero_play">▶  SPIEL STARTEN</string>
+    <string name="hero_launch_now">▶ Jetzt spielen</string>
+    <string name="hero_launch_now_sub">Sofort starten · ohne Warten</string>
+    <string name="hero_launch_wait">◷ Auf Kompilierung warten</string>
+    <string name="hero_launch_wait_sub">Alles vor dem Start kompilieren</string>
+    <string name="status_launch_mode_now">Jetzt spielen: Das Spiel startet sofort, ohne auf die vollständige Vorkompilierung zu warten. Die Einstellung dafür bleibt unverändert.</string>
+    <string name="status_launch_mode_wait">Auf Kompilierung warten: Die vollständige Vorkompilierung endet vor dem Start (früherer Einstieg über den Wartebildschirm möglich).</string>
+    <string name="status_auto_backup_done">Automatisches Backup gespeichert: %1$s (%2$s). Ordner siehe Hilfe.</string>
+    <string name="status_auto_backup_failed">Automatisches Backup fehlgeschlagen: %1$s</string>
+    <string name="status_auto_backup_no_space">Automatisches Backup übersprungen: nicht genug freier Speicher (%1$s).</string>
     <string name="hero_close">✕ Schließen</string>
     <string name="settings_tab_graphics">Grafik</string>
     <string name="settings_tab_performance">Leistung</string>
