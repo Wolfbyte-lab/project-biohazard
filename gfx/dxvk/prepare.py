@@ -2082,14 +2082,23 @@ replace("src/d3d11/d3d11_swapchain.cpp",
 
 replace("src/vulkan/vulkan_presenter.cpp",
         "namespace dxvk::vk {",
-        'extern \"C\" void hp_wsi_pin_surface(void);   /* hp: gfx/dxvk/hp_wsi.cpp */\n\n'
+        'extern \"C\" void hp_wsi_pin_surface(void);   /* hp: gfx/dxvk/hp_wsi.cpp */\n'
+        'extern \"C\" void hp_wsi_target_size(uint32_t* w, uint32_t* h);  /* hp: gfx/dxvk/hp_wsi.cpp */\n\n'
         "namespace dxvk::vk {")
 replace("src/vulkan/vulkan_presenter.cpp",
         "    m_info.imageCount   = pickImageCount(caps, m_info.presentMode, desc.imageCount);\n",
         "    m_info.imageCount   = pickImageCount(caps, m_info.presentMode, desc.imageCount);\n"
         "    Logger::warn(str::format(\"Presenter: swapchain \", m_info.imageExtent.width, \"x\", m_info.imageExtent.height,\n"
         "                             \" caps \", caps.currentExtent.width, \"x\", caps.currentExtent.height,\n"
-        "                             \" want \", desc.imageExtent.width, \"x\", desc.imageExtent.height, \" (hp)\"));\n")
+        "                             \" want \", desc.imageExtent.width, \"x\", desc.imageExtent.height, \" (hp)\"));\n"
+        "    /* hp: the caps report the Android surface, which is panel-sized. The chain has to be the\n"
+        "     * render size or the guest draws into a full-size back buffer and the frame is cropped. */\n"
+        "    { uint32_t rw = 0, rh = 0; hp_wsi_target_size(&rw, &rh);\n"
+        "      if (rw && rh && (m_info.imageExtent.width != rw || m_info.imageExtent.height != rh)) {\n"
+        "        Logger::warn(str::format(\"Presenter: swapchain \", m_info.imageExtent.width, \"x\", m_info.imageExtent.height,\n"
+        "                                 \" clamped to \", rw, \"x\", rh, \" (hp)\"));\n"
+        "        m_info.imageExtent = VkExtent2D { rw, rh };\n"
+        "      } }\n")
 
 replace("src/vulkan/vulkan_presenter.cpp",
         "  VkResult Presenter::recreateSwapChain(const PresenterDesc& desc) {\n"
