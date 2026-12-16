@@ -231,7 +231,6 @@ static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void attach_surface(void)
 {
-    w64_publish_screen_size(g_sw, g_sh);
     ANativeWindow *nw = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
     hp_wsi_set_window(nw);
     w64_log("[android] surface %p", (void *)nw);
@@ -324,12 +323,6 @@ static SDL_Gamepad *g_pad;
 static struct { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } g_hw, g_vpad;
 static pthread_mutex_t g_pad_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sw, g_sh;
-
-/* The compat layer (re2_compat.c, the movie decoder) needs the surface size and cannot see SDL's
- * window. Published where the size is known: right after the window is created, and again whenever
- * the surface is recreated on resume. */
-int w64_screen_w = 0, w64_screen_h = 0;
-void w64_publish_screen_size(int w, int h) { if (w > 0 && h > 0) { w64_screen_w = w; w64_screen_h = h; } }
 
 /* ---- Rumble (hardware gamepad + Android phone Vibrator) & live sensitivity/FPS ---- */
 static volatile int g_rumble_mode = 3; /* 0=off, 1=gamepad, 2=phone, 3=both */
@@ -1271,7 +1264,6 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     g_win = SDL_CreateWindow("Resident Evil 7: Biohazard", 0, 0, SDL_WINDOW_FULLSCREEN);
     if (!g_win) { w64_log("[android] SDL_CreateWindow: %s", SDL_GetError()); return 1; }
     SDL_GetWindowSizeInPixels(g_win, &g_sw, &g_sh);
-    w64_publish_screen_size(g_sw, g_sh);
     const char *rs = getenv("W64_RENDER_SIZE");
     if (rs) sscanf(rs, "%dx%d", &g_sw, &g_sh);
     if (g_sw < g_sh) { int t = g_sw; g_sw = g_sh; g_sh = t; }

@@ -8,10 +8,6 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "mf_sw.h"
-
-/* Surface size published by android/native/android_main.c. Zero until the window exists. */
-extern int w64_screen_w, w64_screen_h;
-void w64_user32_screen(int *w, int *h) { if (w) *w = w64_screen_w; if (h) *h = w64_screen_h; }
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <math.h>
