@@ -2091,20 +2091,7 @@ replace("src/vulkan/vulkan_presenter.cpp",
         "    Logger::warn(str::format(\"Presenter: swapchain \", m_info.imageExtent.width, \"x\", m_info.imageExtent.height,\n"
         "                             \" caps \", caps.currentExtent.width, \"x\", caps.currentExtent.height,\n"
         "                             \" want \", desc.imageExtent.width, \"x\", desc.imageExtent.height, \" (hp)\"));\n"
-        "    /* hp: the caps report the Android surface, which is panel-sized. The chain has to be the\n"
-        "     * render size or the guest draws into a full-size back buffer and the frame is cropped. */\n"
-        "    { uint32_t rw = 0, rh = 0; hp_wsi_target_size(&rw, &rh);\n"
-        "      /* hp: never below what the surface accepts - a chain under minImageExtent is a\n"
-        "       * device-lost, which is what killed the 800x450 run at the logo. */\n"
-        "      if (rw < caps.minImageExtent.width)  rw = caps.minImageExtent.width;\n"
-        "      if (rh < caps.minImageExtent.height) rh = caps.minImageExtent.height;\n"
-        "      if (rw > caps.maxImageExtent.width)  rw = caps.maxImageExtent.width;\n"
-        "      if (rh > caps.maxImageExtent.height) rh = caps.maxImageExtent.height;\n"
-        "      if (rw && rh && (m_info.imageExtent.width != rw || m_info.imageExtent.height != rh)) {\n"
-        "        Logger::warn(str::format(\"Presenter: swapchain \", m_info.imageExtent.width, \"x\", m_info.imageExtent.height,\n"
-        "                                 \" clamped to \", rw, \"x\", rh, \" (hp)\"));\n"
-        "        m_info.imageExtent = VkExtent2D { rw, rh };\n"
-        "      } }\n")
+        "    \" (hp)\"));\n")
 
 replace("src/vulkan/vulkan_presenter.cpp",
         "  VkResult Presenter::recreateSwapChain(const PresenterDesc& desc) {\n"
@@ -2148,7 +2135,7 @@ replace("src/d3d11/d3d11_device.cpp",
         "      uint32_t rw = 0, rh = 0;\n"
         "      hp_wsi_target_size(&rw, &rh);\n"
         "      if (rw && rh && desc.Width >= rw && desc.Height >= rh\n"
-        "       && pDesc->MipLevels <= 1\n"
+        "       && desc.MipLevels <= 1\n"
         "       && (desc.Width != rw || desc.Height != rh)) {\n"
         "        float a = float(desc.Width) / float(desc.Height);\n"
         "        float b = float(rw) / float(rh);\n"
