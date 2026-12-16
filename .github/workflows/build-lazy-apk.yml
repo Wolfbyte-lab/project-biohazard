@@ -113,12 +113,6 @@ jobs:
           fi
           echo "Integrated cache OK ($(stat -c%s "$DEST") bytes), will be embedded at assets/re7_mali_cache.zip"
 
-      - name: Build software video decoder (FFmpeg, LGPL)
-        run: |
-          chmod +x tools/build_ffmpeg.sh
-          JOBS=4 ./tools/build_ffmpeg.sh
-          ls -l third_party/ffmpeg-android/lib
-
       - name: Build clean-room Lazy JIT APK
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
