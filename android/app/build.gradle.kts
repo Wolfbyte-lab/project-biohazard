@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.re7recomp"
         minSdk = 29
         targetSdk = 35
-        versionCode = 39
-        versionName = "0.4.13-mali1"
+        versionCode = 41
+        versionName = "0.5.0-mali"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -26,6 +26,9 @@ android {
     }
     androidResources {
         noCompress += "bin"
+        // Integrated ready-made cache ZIP: already compressed, store as-is
+        // (no double compression, AssetManager.openFd can report its size).
+        noCompress += "zip"
     }
     val ks = System.getenv("RE2_KEYSTORE")
     signingConfigs {

@@ -10,6 +10,7 @@ android/build/
 android/app/build/
 android/app/src/main/jniLibs/
 android/app/src/main/assets/aot/
+android/app/src/main/assets/re7_mali_cache.zip
 android/local.properties
 *.apk
 *.so

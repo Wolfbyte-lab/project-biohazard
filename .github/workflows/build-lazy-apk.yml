@@ -40,6 +40,41 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
+      - name: Fetch integrated Mali cache into APK assets
+        run: |
+          # Owner-uploaded ready-made cache (283 MB ZIP, jit_cache +
+          # dxvk269_cache), embedded so a fresh install starts warm with
+          # no external import. Fetched at build time only: the ZIP is
+          # gitignored and never committed. Failure FAILS the build
+          # clearly instead of silently shipping an APK without the
+          # integrated cache the owner asked for.
+          mkdir -p android/app/src/main/assets
+          DEST=android/app/src/main/assets/re7_mali_cache.zip
+          URL="https://drive.usercontent.google.com/download?id=1jRY9UjiZwzTXjuXEOo3lFSQ8_vh1zvay&export=download&confirm=t"
+          if ! curl -L --fail --retry 3 --retry-delay 10 -o "$DEST" "$URL"; then
+            echo "::error::Integrated cache download from Google Drive failed; refusing to ship an APK without it. Check the Drive file sharing/link."
+            rm -f "$DEST"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$DEST")
+          echo "Integrated cache downloaded: $SIZE bytes"
+          if [ "$SIZE" -lt 100000000 ]; then
+            echo "::error::Integrated cache download too small ($SIZE bytes); likely a Drive interstitial page, not the ZIP."
+            rm -f "$DEST"
+            exit 1
+          fi
+          if [ "$(head -c2 "$DEST")" != "PK" ]; then
+            echo "::error::Integrated cache download is not a ZIP (no PK signature)."
+            rm -f "$DEST"
+            exit 1
+          fi
+          if ! unzip -l "$DEST" | grep -q "jit_cache/"; then
+            echo "::error::Integrated cache ZIP has no jit_cache/ entries."
+            rm -f "$DEST"
+            exit 1
+          fi
+          echo "Integrated cache OK, will be embedded at assets/re7_mali_cache.zip"
+
       - name: Build clean-room Lazy JIT APK
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
@@ -70,7 +105,10 @@ jobs:
           if unzip -l "$APK" | grep -q "lib/arm64-v8a/libvulkan_wrapper.so"; then
             echo "ERROR: libvulkan_wrapper.so present in APK (wrapper removed in 0.4.4)" >&2; exit 1
           fi
-          echo "APK native libs check PASS"
+          if ! unzip -l "$APK" | grep -q "assets/re7_mali_cache.zip"; then
+            echo "ERROR: APK is missing assets/re7_mali_cache.zip (integrated cache)" >&2; exit 1
+          fi
+          echo "APK native libs + integrated cache check PASS"
 
       - name: Upload Lazy JIT APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

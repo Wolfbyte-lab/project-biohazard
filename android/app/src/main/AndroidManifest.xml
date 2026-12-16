@@ -5,6 +5,8 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Only for the explicit "Download Optimized Cache" button (Google Drive). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- allowNativeHeapPointerTagging=false: guest x86-64 code treats pointers as plain 64-bit integers. -->
     <application
         android:label="@string/app_name"
