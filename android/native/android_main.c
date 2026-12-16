@@ -763,8 +763,13 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
      * let the game use its own default; that keeps its geometry correct, and the target clamp and
      * the viewport fit are switched off with it so nothing is scaled behind its back. */
     char dm_line[64];
-    if (0) {
+    /* hp: when the game's own table has an entry for the render size, select it. The key does not
+     * set the output size (the swap chain desc does), but it does set the canvas the game composes
+     * on, and without it the guest falls back to a 1920x1080 layout that the clamp then has to
+     * shrink behind its back. No entry -> no key, and the clamp stays the fallback. */
+    if (dm_code >= 0) {
         snprintf(dm_line, sizeof dm_line, "FullScreenDisplayMode=%d\r\n", dm_code);
+        w64_log("[android] re7_config.ini: selecting the game's own mode %d for %dx%d", dm_code, sw, sh);
     } else {
         dm_line[0] = 0;
         setenv("HP_NO_TARGET_CLAMP", "1", 1);
