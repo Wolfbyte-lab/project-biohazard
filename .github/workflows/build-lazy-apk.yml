@@ -64,9 +64,19 @@ jobs:
             exit 1
           fi
           if [ "$(head -c2 "$DEST")" != "PK" ]; then
-            echo "::error::Integrated cache download is not a ZIP (no PK signature)."
+            # Owner archive may be a TAR named .zip (verified 2026-12-15:
+            # POSIX tar with jit_cache/ + dxvk269_cache/). Convert just
+            # the cache folders to a real ZIP for the embedded asset.
+            echo "Download is not a ZIP; trying TAR conversion of cache folders"
+            mkdir -p /tmp/cache_extract
+            if ! tar -xf "$DEST" -C /tmp/cache_extract jit_cache dxvk269_cache; then
+              echo "::error::Integrated cache download is neither ZIP nor TAR with cache folders."
+              rm -f "$DEST"
+              exit 1
+            fi
             rm -f "$DEST"
-            exit 1
+            (cd /tmp/cache_extract && zip -qr "$OLDPWD/$DEST" jit_cache dxvk269_cache)
+            echo "Converted TAR cache to ZIP: $(stat -c%s "$DEST") bytes"
           fi
           if ! unzip -l "$DEST" | grep -q "jit_cache/"; then
             echo "::error::Integrated cache ZIP has no jit_cache/ entries."
