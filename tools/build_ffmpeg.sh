@@ -52,12 +52,12 @@ cd "$SRC"
   --disable-autodetect --disable-avdevice --disable-avfilter --disable-postproc \
   --disable-swscale --disable-debug --disable-symver \
   --disable-gpl --disable-nonfree --disable-version3 \
-  --enable-static --disable-shared --enable-pic \
+  --enable-static --disable-shared --enable-pic --disable-asm \
   --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
   --enable-demuxer=asf \
   --enable-decoder=vc1,wmv3,wmav1,wmav2,wmapro \
   --enable-parser=vc1 \
-  --extra-cflags="-O3 -fPIC -ffunction-sections -fdata-sections" \
+  --extra-cflags="-O2 -fPIC -ffunction-sections -fdata-sections" \
   --extra-ldflags="-Wl,--gc-sections" \
   > "$TP/ffmpeg-configure.log" 2>&1 || { tail -30 "$TP/ffmpeg-configure.log"; exit 1; }
 
