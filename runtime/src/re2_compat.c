@@ -530,7 +530,6 @@ typedef struct {
     int32_t refs;
     uint32_t len;
     uint8_t *ext; /* set when the bytes are owned elsewhere (software decode path) */
-    int ext_owned; /* 1 = free(ext) when the last reference goes, 0 = the owner keeps it */
     uint8_t data[];
 } mf_frame_buf_t;
 
@@ -576,11 +575,6 @@ typedef struct {
     int eos_logged;
     uint64_t guest_istream;
     mf_vid_t *vid;
-    uint8_t *black_buf;        /* one reusable black NV12 frame for the fallback */
-    size_t black_len;
-    uint64_t movie_end_100ns;  /* how long the movie runs; 0 = unknown */
-    uint64_t last_ts_100ns;    /* timestamp of the last sample handed out */
-    int black_logged;
     mf_frame_buf_t *fbuf;
     uint64_t sample_time_100ns;
     uint64_t sample_dur_100ns;
@@ -593,7 +587,7 @@ static void mf_fbuf_release(mf_frame_buf_t *fb)
 {
     if (!fb) return;
     if (__atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) <= 0) {
-        if (fb->ext && fb->ext_owned) free(fb->ext);
+        if (fb->ext) free(fb->ext);
         free(fb);
     }
 }
@@ -908,7 +902,6 @@ static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *ou
             fb->refs = 1;
             fb->len = (uint32_t)len;
             fb->ext = data;
-            fb->ext_owned = 1;
             v->frames_decoded++;
             if (out_fb) *out_fb = fb; else mf_fbuf_release(fb);
             if (out_ts_100ns) *out_ts_100ns = ts;
@@ -1114,11 +1107,6 @@ static void mf_Release_(CPU *c)
         if (o->fbuf) {
             mf_fbuf_release(o->fbuf);
             o->fbuf = NULL;
-        }
-        if (o->black_buf) {
-            free(o->black_buf);
-            o->black_buf = NULL;
-            o->black_len = 0;
         }
         free(o);
         RET(0);
@@ -1367,64 +1355,27 @@ static void mf_sr_ReadSample_(CPU *c)
             if (pSample) wr64(pSample, (uint64_t)(uintptr_t)samp);
             RET(0);
         }
-        /* Never end the movie before its own length has run. A decoder that stops early, for
-         * any reason, keeps the clock running with black frames of the delivered size: he
-         * would rather watch black than have the game skip the scene. */
-        uint64_t clock = sr->last_ts_100ns ? sr->last_ts_100ns + 333333ull
-                                          : (uint64_t)idx * 333333ull;
-        if (sr->movie_end_100ns > 0 && clock < sr->movie_end_100ns) {
-            uint32_t bw = sr->vid->w, bh = sr->vid->h;
-            size_t blen = (size_t)bw * bh * 3u / 2u;
-            if (blen && (sr->black_buf == NULL || sr->black_len != blen)) {
-                free(sr->black_buf);
-                sr->black_buf = (uint8_t *)malloc(blen);
-                sr->black_len = sr->black_buf ? blen : 0;
-                if (sr->black_buf) {
-                    /* Limited-range black, the same values their own black frame uses:
-                     * Y=0x10 and neutral chroma 0x80. Zeros would read as green. */
-                    memset(sr->black_buf, 0x10, (size_t)bw * bh);
-                    memset(sr->black_buf + (size_t)bw * bh, 0x80, blen - (size_t)bw * bh);
-                }
-            }
-            mf_frame_buf_t *bfb = sr->black_buf ? (mf_frame_buf_t *)calloc(1, sizeof(*bfb)) : NULL;
-            if (bfb) {
-                bfb->refs = 1;
-                bfb->len = (uint32_t)blen;
-                bfb->ext = sr->black_buf;
-                bfb->ext_owned = 0;
-                if (!sr->black_logged) {
-                    sr->black_logged = 1;
-                    w64_log("[mf-sw] reader %p: decoder stopped after %u frames at %.2fs of %.2fs (rc=%d), "
-                            "playing %ux%u black until the movie ends",
-                            (void *)sr, sr->vid->frames_decoded, (double)clock / 1e7,
-                            (double)sr->movie_end_100ns / 1e7, dr, bw, bh);
-                }
-                sr->last_ts_100ns = clock;
-                sr->frame_idx++;
-                sr->total_delivered++;
-                mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
-                samp->is_audio = 0;
-                samp->fbuf = bfb;
-                samp->sample_time_100ns = clock;
-                samp->sample_dur_100ns = 333333ull;
-                if (pActual) wr32(pActual, 0u);
-                if (pFlags) wr32(pFlags, 0u);
-                if (pTs) wr64(pTs, clock);
-                if (pSample) wr64(pSample, (uint64_t)(uintptr_t)samp);
-                RET(0);
-            }
-            if (bfb) free(bfb);
-        }
         if (!sr->eos_logged) {
             sr->eos_logged = 1;
-            w64_log("[mf-codec] reader %p reached the end of the movie after %u decoded frames (rc=%d)",
+            w64_log("[mf-codec] reader %p reached EOS after %u decoded frames (rc=%d)",
                     (void *)sr, sr->vid->frames_decoded, dr);
         }
-        if (pActual) wr32(pActual, 0u);
-        if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
-        if (pTs) wr64(pTs, sr->last_ts_100ns ? sr->last_ts_100ns : (uint64_t)idx * 333333ull);
-        if (pSample) wr64(pSample, 0);
-        RET(0);
+        if (sr->vid->frames_decoded == 0) {
+            /* A decoder that produced no frames at all is dropped, and this reader falls
+             * through to the black-frame + EOS shim below instead of handing the game an
+             * immediate end of stream, which makes it skip the movie. */
+            mf_vid_t *dead = sr->vid;
+            sr->vid = NULL;
+            mf_vid_destroy(dead);
+            w64_log("[mf-diag] reader %p dropped the decoder after 0 decoded frames, using the black-frame shim",
+                    (void *)sr);
+        } else {
+            if (pActual) wr32(pActual, 0u);
+            if (pFlags) wr32(pFlags, 0x00000002u); /* MF_SOURCE_READERF_ENDOFSTREAM */
+            if (pTs) wr64(pTs, (uint64_t)idx * 333333ull);
+            if (pSample) wr64(pSample, 0);
+            RET(0);
+        }
     }
 #endif
 
@@ -1443,7 +1394,6 @@ static void mf_sr_ReadSample_(CPU *c)
                 fb->refs = 1;
                 fb->len = (uint32_t)len;
                 fb->ext = pcm;
-                fb->ext_owned = 1;
                 mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
                 samp->is_audio = 1;
                 samp->fbuf = fb;
@@ -1508,10 +1458,8 @@ static void mf_sr_ReadSample_(CPU *c)
         if (pSample) wr64(pSample, (uint64_t)(uintptr_t)samp);
         RET(0);
     }
-    if (!req_audio && (idx <= 16u || (sr && sr->movie_end_100ns &&
-                                       (uint64_t)idx * 333333ull < sr->movie_end_100ns))) {
-        /* Black NV12 frames: at least 16 (satisfies the [rdi+0x68] >= 15 prebuffer gate) and,
-         * when the movie length is known, for its whole length so the scene is never skipped. */
+    if (!req_audio && idx <= 16u) {
+        /* Deliver 16 valid black NV12 video frames (satisfies [rdi+0x68] >= 15 prebuffer gate). */
         if (sr && !sr->first_logged) {
             sr->first_logged = 1;
             w64_log("[mf] shim reader %p delivering first sample (video, stream=%#x)", (void *)sr, stream);
@@ -1830,26 +1778,10 @@ static void mf_CreateSourceReader_(CPU *c)
                     if (hdr_filled >= 8 && memcmp(hdr + 4, "ftyp", 4) == 0)
                         w64_log("[mf-codec] reader %p: MP4 ftyp signature, direct AMediaCodec", (void *)sr);
                     sr->vid = mf_vid_open_fd(fd, total, sr);
-                    if (sr->vid) {
-                        sr->movie_end_100ns = sr->vid->duration_100ns;
-                        if (sr->movie_end_100ns == 0) {
-                            sr->movie_end_100ns = total * 10ull;
-                            if (sr->movie_end_100ns > 3000000000ull) sr->movie_end_100ns = 3000000000ull;
-                            w64_log("[mf-codec] reader %p: the file reports no duration, using the %.1fs estimate",
-                                    (void *)sr, (double)sr->movie_end_100ns / 1e7);
-                        }
-                    } else {
+                    if (!sr->vid) {
                         close(fd);
-                        /* Nothing opened, so the length is unknown: estimate one second of
-                         * movie per MiB (capped at five minutes) so the reader plays black for
-                         * the length of the scene instead of ending it immediately, which is
-                         * what makes the game skip it. */
-                        sr->movie_end_100ns = total * 10ull;
-                        if (sr->movie_end_100ns > 3000000000ull) sr->movie_end_100ns = 3000000000ull;
-                        w64_log("[mf-codec] reader %p: no decoder opened this %s stream (%llu bytes); "
-                                "playing %.1fs of black rather than ending the movie",
-                                (void *)sr, skipped_asf ? "ASF/WMV" : "buffered",
-                                (unsigned long long)total, (double)sr->movie_end_100ns / 1e7);
+                        w64_log("[mf-codec] reader %p: no decoder opened this %s stream, falling back to the shim reader",
+                                (void *)sr, skipped_asf ? "ASF/WMV" : "buffered");
                     }
                 } else if (skipped_asf) {
                     close(fd);
