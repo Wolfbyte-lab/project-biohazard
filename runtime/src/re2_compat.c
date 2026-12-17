@@ -530,6 +530,7 @@ typedef struct {
     int32_t refs;
     uint32_t len;
     uint8_t *ext; /* set when the bytes are owned elsewhere (software decode path) */
+    int ext_owned; /* 1 = free(ext) when the last reference goes, 0 = the owner keeps it */
     uint8_t data[];
 } mf_frame_buf_t;
 
@@ -575,6 +576,8 @@ typedef struct {
     int eos_logged;
     uint64_t guest_istream;
     mf_vid_t *vid;
+    uint8_t *black_buf;        /* one reusable black NV12 frame for the fallback */
+    size_t black_len;
     uint64_t movie_end_100ns;  /* how long the movie runs; 0 = unknown */
     uint64_t last_ts_100ns;    /* timestamp of the last sample handed out */
     int black_logged;
@@ -590,7 +593,7 @@ static void mf_fbuf_release(mf_frame_buf_t *fb)
 {
     if (!fb) return;
     if (__atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) <= 0) {
-        if (fb->ext) free(fb->ext);
+        if (fb->ext && fb->ext_owned) free(fb->ext);
         free(fb);
     }
 }
@@ -905,6 +908,7 @@ static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *ou
             fb->refs = 1;
             fb->len = (uint32_t)len;
             fb->ext = data;
+            fb->ext_owned = 1;
             v->frames_decoded++;
             if (out_fb) *out_fb = fb; else mf_fbuf_release(fb);
             if (out_ts_100ns) *out_ts_100ns = ts;
@@ -1111,6 +1115,11 @@ static void mf_Release_(CPU *c)
             mf_fbuf_release(o->fbuf);
             o->fbuf = NULL;
         }
+        if (o->black_buf) {
+            free(o->black_buf);
+            o->black_buf = NULL;
+            o->black_len = 0;
+        }
         free(o);
         RET(0);
     }
@@ -1221,7 +1230,7 @@ static void mf_buf_Lock_(CPU *c)
     uint8_t *ptr;
     uint32_t len;
     if (o && o->fbuf) {
-        ptr = o->fbuf->data;
+        ptr = mf_fb_data(o->fbuf);
         len = o->fbuf->len;
     } else {
         int is_aud = o && o->is_audio;
@@ -1363,15 +1372,26 @@ static void mf_sr_ReadSample_(CPU *c)
          * would rather watch black than have the game skip the scene. */
         uint64_t clock = sr->last_ts_100ns ? sr->last_ts_100ns + 333333ull
                                           : (uint64_t)idx * 333333ull;
-        if (sr->movie_end_100ns == 0 || clock < sr->movie_end_100ns) {
+        if (sr->movie_end_100ns > 0 && clock < sr->movie_end_100ns) {
             uint32_t bw = sr->vid->w, bh = sr->vid->h;
             size_t blen = (size_t)bw * bh * 3u / 2u;
-            mf_frame_buf_t *bfb = (mf_frame_buf_t *)calloc(1, sizeof(*bfb));
-            uint8_t *black = (uint8_t *)calloc(1, blen ? blen : 1u);
-            if (bfb && black) {
+            if (blen && (sr->black_buf == NULL || sr->black_len != blen)) {
+                free(sr->black_buf);
+                sr->black_buf = (uint8_t *)malloc(blen);
+                sr->black_len = sr->black_buf ? blen : 0;
+                if (sr->black_buf) {
+                    /* Limited-range black, the same values their own black frame uses:
+                     * Y=0x10 and neutral chroma 0x80. Zeros would read as green. */
+                    memset(sr->black_buf, 0x10, (size_t)bw * bh);
+                    memset(sr->black_buf + (size_t)bw * bh, 0x80, blen - (size_t)bw * bh);
+                }
+            }
+            mf_frame_buf_t *bfb = sr->black_buf ? (mf_frame_buf_t *)calloc(1, sizeof(*bfb)) : NULL;
+            if (bfb) {
                 bfb->refs = 1;
                 bfb->len = (uint32_t)blen;
-                bfb->ext = black;
+                bfb->ext = sr->black_buf;
+                bfb->ext_owned = 0;
                 if (!sr->black_logged) {
                     sr->black_logged = 1;
                     w64_log("[mf-sw] reader %p: decoder stopped after %u frames at %.2fs of %.2fs (rc=%d), "
@@ -1394,7 +1414,6 @@ static void mf_sr_ReadSample_(CPU *c)
                 RET(0);
             }
             if (bfb) free(bfb);
-            if (black) free(black);
         }
         if (!sr->eos_logged) {
             sr->eos_logged = 1;
@@ -1424,6 +1443,7 @@ static void mf_sr_ReadSample_(CPU *c)
                 fb->refs = 1;
                 fb->len = (uint32_t)len;
                 fb->ext = pcm;
+                fb->ext_owned = 1;
                 mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
                 samp->is_audio = 1;
                 samp->fbuf = fb;
@@ -1812,6 +1832,12 @@ static void mf_CreateSourceReader_(CPU *c)
                     sr->vid = mf_vid_open_fd(fd, total, sr);
                     if (sr->vid) {
                         sr->movie_end_100ns = sr->vid->duration_100ns;
+                        if (sr->movie_end_100ns == 0) {
+                            sr->movie_end_100ns = total * 10ull;
+                            if (sr->movie_end_100ns > 3000000000ull) sr->movie_end_100ns = 3000000000ull;
+                            w64_log("[mf-codec] reader %p: the file reports no duration, using the %.1fs estimate",
+                                    (void *)sr, (double)sr->movie_end_100ns / 1e7);
+                        }
                     } else {
                         close(fd);
                         /* Nothing opened, so the length is unknown: estimate one second of
