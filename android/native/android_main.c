@@ -684,38 +684,6 @@ static void mkdirs(const char *path)
 /* Seed re7_config.ini into <userdir>/game_overlay/ on first run or whenever the user
  * switches Resolution, Graphics Preset, Interlaced, or FPS cap in the launcher (original PC folder stays RO).
  * Uses exact RE Engine (2017) DX11 INI keys verified from re7_config.ini. */
-/* Rewrite "key=value" inside a config file, leaving every other byte as it is.
- * key includes the '='. Returns 1 when the file changed. */
-static int seed_set_key(const char *path, const char *key, const char *val)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz >= (1 << 20)) { fclose(f); return 0; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return 0; }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[n] = 0;
-    char *k = strstr(buf, key);
-    if (!k) { free(buf); return 0; }
-    char *v = k + strlen(key);
-    char *end = v;
-    while (*end && *end != '\r' && *end != '\n') end++;
-    size_t have = (size_t)(end - v), want = strlen(val);
-    if (have == want && memcmp(v, val, want) == 0) { free(buf); return 0; }
-    FILE *o = fopen(path, "wb");
-    if (!o) { free(buf); return 0; }
-    fwrite(buf, 1, (size_t)(v - buf), o);
-    fputs(val, o);
-    fwrite(end, 1, strlen(end), o);
-    fclose(o);
-    free(buf);
-    return 1;
-}
-
 static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, const char *preset)
 {
     char dir[1400], p[1500], mp[1500];
@@ -816,15 +784,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
             }
             if (cf) fclose(cf);
         }
-        /* Fullscreen is applied by the port on every launch, whatever the game stored.
-         * Only these two keys are touched; every other line in the file is left alone. */
-        {
-            int a = seed_set_key(p, "FullScreenMode=", "true");
-            int b = seed_set_key(p, "WindowMode=", "Fullscreen");
-            if (a || b)
-                w64_log("[resdiag] forced fullscreen in the preserved config (FullScreenMode=%s WindowMode=%s)",
-                        a ? "true" : "already", b ? "Fullscreen" : "already");
-        }
         return;
     }
 
@@ -885,11 +844,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
             if ((k = strstr(buf, "WindowMode=")) != NULL) sscanf(k + 11, "%31[^\r\n]", carry_win);
         }
     }
-    /* Forced, not carried: he asked for the game to come up fullscreen every launch, and the
-     * game does not persist the choice anywhere this launcher can read. Nothing else in the
-     * template changes. */
-    const char *fs_val = "true";
-    const char *win_val = "Fullscreen";
+    const char *fs_val = carry_fs[0] ? carry_fs : "false";
+    const char *win_val = carry_win[0] ? carry_win : "Borderless";
     FILE *f = fopen(p, "wb");
     if (!f) return;
     fprintf(f,
@@ -935,7 +891,7 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
             sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, mali_defaults, tex, low_ram, res_idx, n_modes);
     w64_log("[android] re7_config.ini rewrite carried display keys: FullScreenMode=%s WindowMode=%s (%s/%s)",
-            fs_val, win_val, carry_fs[0] ? carry_fs : "absent", carry_win[0] ? carry_win : "absent");
+            fs_val, win_val, carry_fs[0] ? "kept" : "template", carry_win[0] ? "kept" : "template");
 }
 
 static int cmp_str_asc(const void *a, const void *b)
