@@ -108,6 +108,15 @@ static void sw_ctx_close(sw_ctx *c)
     c->iobuf = NULL;
 }
 
+/* Every failure below names the step and FFmpeg's own reason, so one run of the game is
+ * enough to tell which part refused the movie. */
+static const char *sw_err(int e)
+{
+    static __thread char buf[128];
+    if (av_strerror(e, buf, sizeof buf) < 0) snprintf(buf, sizeof buf, "error %d", e);
+    return buf;
+}
+
 static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType type,
                        const char *tag, int thread_count)
 {
@@ -116,15 +125,25 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
     c->total = total_bytes;
     c->stream = -1;
 
-    if (fd < 0 || total_bytes < 64) return -1;
+    if (fd < 0 || total_bytes < 64) {
+        w64_log("[mf-sw] %s: refusing to open (fd=%d, %llu bytes)", tag, fd, (unsigned long long)total_bytes);
+        return -1;
+    }
+    {
+        uint8_t magic[16] = { 0 };
+        ssize_t got = pread(fd, magic, sizeof magic, 0);
+        w64_log("[mf-sw] %s: opening %llu bytes, first bytes %02x%02x%02x%02x %02x%02x%02x%02x (%zd read)",
+                tag, (unsigned long long)total_bytes, magic[0], magic[1], magic[2], magic[3],
+                magic[4], magic[5], magic[6], magic[7], got);
+    }
 
     c->iobuf = (uint8_t *)av_malloc(SW_IO_BUF);
-    if (!c->iobuf) return -1;
+    if (!c->iobuf) { w64_log("[mf-sw] %s: out of memory for the read buffer", tag); return -1; }
     c->avio = avio_alloc_context(c->iobuf, SW_IO_BUF, 0, c, sw_io_read, NULL, sw_io_seek);
-    if (!c->avio) { av_freep(&c->iobuf); return -1; }
+    if (!c->avio) { w64_log("[mf-sw] %s: avio_alloc_context failed", tag); av_freep(&c->iobuf); return -1; }
 
     c->fmt = avformat_alloc_context();
-    if (!c->fmt) { sw_ctx_close(c); return -1; }
+    if (!c->fmt) { w64_log("[mf-sw] %s: avformat_alloc_context failed", tag); sw_ctx_close(c); return -1; }
     c->fmt->pb = c->avio;
     c->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     c->fmt->iformat = av_find_input_format("asf"); /* we only ever see ASF/WMV here */
@@ -133,11 +152,14 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
         sw_ctx_close(c);
         return -1;
     }
-    if (avformat_open_input(&c->fmt, NULL, c->fmt->iformat, NULL) < 0) {
-        w64_log("[mf-sw] %s: avformat_open_input failed (not a readable ASF container)", tag);
+    {
+    int oret = avformat_open_input(&c->fmt, NULL, c->fmt->iformat, NULL);
+    if (oret < 0) {
+        w64_log("[mf-sw] %s: avformat_open_input failed: %s", tag, sw_err(oret));
         c->fmt = NULL; /* avformat_open_input frees it on failure */
         sw_ctx_close(c);
         return -1;
+    }
     }
     if (avformat_find_stream_info(c->fmt, NULL) < 0)
         w64_log("[mf-sw] %s: avformat_find_stream_info failed, using the header as-is", tag);
@@ -152,8 +174,16 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
     }
     AVStream *st = c->fmt->streams[idx];
     c->dec = avcodec_alloc_context3(codec);
-    if (!c->dec) { sw_ctx_close(c); return -1; }
-    if (avcodec_parameters_to_context(c->dec, st->codecpar) < 0) { sw_ctx_close(c); return -1; }
+    if (!c->dec) { w64_log("[mf-sw] %s: avcodec_alloc_context3 failed", tag); sw_ctx_close(c); return -1; }
+    {
+        int pret = avcodec_parameters_to_context(c->dec, st->codecpar);
+        if (pret < 0) {
+            w64_log("[mf-sw] %s: avcodec_parameters_to_context(%s) failed: %s",
+                    tag, codec->name, sw_err(pret));
+            sw_ctx_close(c);
+            return -1;
+        }
+    }
     c->dec->pkt_timebase = st->time_base;
     /* Phones have to fit a 1080p60 stream into a frame budget, and this software path is
      * the only decoder these movies have. FAST drops the checks that do not change the
@@ -174,13 +204,16 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
         c->dec->thread_count = thread_count;
         c->dec->thread_type = FF_THREAD_FRAME;
     }
-    if (avcodec_open2(c->dec, codec, NULL) < 0) {
-        w64_log("[mf-sw] %s: avcodec_open2(%s) failed", tag, codec->name);
+    {
+    int cret = avcodec_open2(c->dec, codec, NULL);
+    if (cret < 0) {
+        w64_log("[mf-sw] %s: avcodec_open2(%s) failed: %s", tag, codec->name, sw_err(cret));
         sw_ctx_close(c);
         return -1;
     }
+    }
     c->pkt = av_packet_alloc();
-    if (!c->pkt) { sw_ctx_close(c); return -1; }
+    if (!c->pkt) { w64_log("[mf-sw] %s: av_packet_alloc failed", tag); sw_ctx_close(c); return -1; }
     c->stream = idx;
     c->start_us = AV_NOPTS_VALUE;
     if (!c->logged_format) {
@@ -299,7 +332,7 @@ const char *mf_sw_version(void) { return av_version_info(); }
 mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
 {
     mf_sw_video *v = (mf_sw_video *)calloc(1, sizeof(*v));
-    if (!v) return NULL;
+    if (!v) { w64_log("[mf-sw] video: out of memory for the decoder state"); return NULL; }
     /* FFmpeg's VC-1 decoder declares no threading capability at all (libavcodec/vc1dec.c:
      * AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY only), so the decoder clamps this back to one
      * thread however many we ask for. The cost has to come out of the frame around the
@@ -311,7 +344,12 @@ mf_sw_video *mf_sw_video_open(int fd, uint64_t total_bytes)
         return NULL;
     }
     v->frame = av_frame_alloc();
-    if (!v->frame) { sw_ctx_close(&v->c); free(v); return NULL; }
+    if (!v->frame) {
+        w64_log("[mf-sw] video: av_frame_alloc failed");
+        sw_ctx_close(&v->c);
+        free(v);
+        return NULL;
+    }
 
     AVStream *st = v->c.fmt->streams[v->c.stream];
     v->w = (uint32_t)(v->c.dec->width > 0 ? v->c.dec->width : st->codecpar->width);
