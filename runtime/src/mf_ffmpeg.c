@@ -166,6 +166,28 @@ static int sw_ctx_open(sw_ctx *c, int fd, uint64_t total_bytes, enum AVMediaType
 
     const AVCodec *codec = NULL;
     int idx = av_find_best_stream(c->fmt, type, -1, -1, &codec, 0);
+    if (idx < 0 && type == AVMEDIA_TYPE_AUDIO) {
+        /* The ASF demuxer can leave a stream's type unknown, and then
+         * av_find_best_stream answers "stream not found" even though the container
+         * holds the track. List what the file really has and take the first stream
+         * that a decoder in this build can open. */
+        w64_log("[mf-sw] %s: av_find_best_stream found no audio (%d), container holds %u streams",
+                tag, idx, c->fmt->nb_streams);
+        for (unsigned i = 0; i < c->fmt->nb_streams; i++) {
+            AVCodecParameters *par = c->fmt->streams[i]->codecpar;
+            const AVCodec *d = avcodec_find_decoder(par->codec_id);
+            w64_log("[mf-sw] %s: stream %u type=%d codec_id=%d (%s) decoder=%s channels=%d rate=%d",
+                    tag, i, (int)par->codec_type, (int)par->codec_id,
+                    avcodec_get_name(par->codec_id), d ? d->name : "none",
+                    par->ch_layout.nb_channels, par->sample_rate);
+            if (idx < 0 && d && d->type == AVMEDIA_TYPE_AUDIO) {
+                idx = (int)i;
+                codec = d;
+                w64_log("[mf-sw] %s: using stream %u (%s) even though its type was unknown",
+                        tag, i, d->name);
+            }
+        }
+    }
     if (idx < 0 || !codec) {
         w64_log("[mf-sw] %s: no usable %s stream (av_find_best_stream=%d)",
                 tag, type == AVMEDIA_TYPE_VIDEO ? "video" : "audio", idx);
