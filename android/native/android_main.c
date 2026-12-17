@@ -826,6 +826,26 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
         aa = "FXAA+TAA";
+    /* Preserve a display choice the user already made. The template below is a full rewrite,
+     * so it would otherwise reset fullscreen to off on every reseed. Read the file we are
+     * about to replace and carry FullScreenMode and WindowMode forward; a fresh install has
+     * no file, so nothing is carried and the template values stand. */
+    char carry_fs[16] = "";
+    char carry_win[32] = "";
+    {
+        FILE *cf = fopen(p, "rb");
+        if (cf) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, cf);
+            buf[n] = 0;
+            fclose(cf);
+            const char *k;
+            if ((k = strstr(buf, "FullScreenMode=")) != NULL) sscanf(k + 15, "%15[^\r\n]", carry_fs);
+            if ((k = strstr(buf, "WindowMode=")) != NULL) sscanf(k + 11, "%31[^\r\n]", carry_win);
+        }
+    }
+    const char *fs_val = carry_fs[0] ? carry_fs : "false";
+    const char *win_val = carry_win[0] ? carry_win : "Borderless";
     FILE *f = fopen(p, "wb");
     if (!f) return;
     fprintf(f,
@@ -837,8 +857,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "ImageQualityRate=%s\r\n"
         "Fov=40\r\n"
         "FullScreenDisplayMode=%d\r\n"
-        "FullScreenMode=false\r\n"
-        "WindowMode=Borderless\r\n"
+        "FullScreenMode=%s\r\n"
+        "WindowMode=%s\r\n"
         "VSync=false\r\n"
         "FramerateSetting=VARIABLE\r\n"
         "AntiAliasing=%s\r\n"
@@ -864,12 +884,14 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
         "[Display]\r\n"
         "HDRMode=0\r\n",
         rmethod ? "Interlaced" : "Normal", iqr,
-        res_idx, aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
+        res_idx, fs_val, win_val, aa, dof, shd, mesh, tex, samp, ao, ssr, ssss, bloom, flare);
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
     w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
             sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, mali_defaults, tex, low_ram, res_idx, n_modes);
+    w64_log("[android] re7_config.ini rewrite carried display keys: FullScreenMode=%s WindowMode=%s (%s/%s)",
+            fs_val, win_val, carry_fs[0] ? "kept" : "template", carry_win[0] ? "kept" : "template");
 }
 
 static int cmp_str_asc(const void *a, const void *b)
