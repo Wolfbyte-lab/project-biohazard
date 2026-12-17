@@ -29,6 +29,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # One signing key for every build of this port, so an APK installs over the previous one
+      # instead of forcing an uninstall (which takes the saves with it). The key lives in the
+      # repository secrets RE7_KEYSTORE_B64 (base64 of the PKCS12) and RE7_KEYSTORE_PASSWORD.
+      # Without them the build falls back to a throwaway key, as it did before.
+      - name: Restore the project signing key
+        env:
+          KS_B64: ${{ secrets.RE7_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.RE7_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ]; then
+            echo "::warning::RE7_KEYSTORE_B64 is not set; this build gets a throwaway signing key"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/signing/release.p12"
+          chmod 600 "$RUNNER_TEMP/signing/release.p12"
+          {
+            echo "RE2_KEYSTORE=$RUNNER_TEMP/signing/release.p12"
+            echo "RE2_KEYSTORE_PASSWORD=$KS_PASS"
+            echo "RE2_KEY_ALIAS=re7recomp"
+            echo "RE2_KEY_PASSWORD=$KS_PASS"
+          } >> "$GITHUB_ENV"
+          echo "signing key restored"
+
       - name: Run clean-tree audit (zero copyrighted game bytes)
         run: python3 tools/audit_clean_tree.py
 
